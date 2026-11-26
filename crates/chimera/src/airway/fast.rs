@@ -77,6 +77,8 @@ pub(super) struct Fast {
     llp: Vec<f32>,
     /// per junction node: Σ 1/L of its open series branches
     glsum: Vec<f64>,
+    /// the scalar pass's branches (ports and joints), in branch order
+    sb: Vec<Sb>,
     // state (lub[k + 1] is the link k → k + 1, lub[0] stays 0)
     p: Vec<f32>,
     lub: Vec<f32>,
@@ -107,6 +109,36 @@ pub(super) struct Fast {
     wk: Vec<f32>,
     winv: Vec<f32>,
     wrad: Vec<f32>,
+}
+
+/// A branch of the scalar pass (a port or a series joint between tubes) with its constants,
+/// its coefficients and its state in one place: the per-sample pass reads this instead of a
+/// dozen bounds-checked arrays (MPC port). u, mom and l_prev go back to the f64 arrays at each
+/// export, u every sample (the voice reads the ports' flows).
+#[derive(Clone, Debug, Default)]
+struct Sb {
+    j: usize,
+    a: usize,
+    b: usize,
+    port: bool,
+    /// an end is a junction (a port adds its 1/L there every sample)
+    junction: bool,
+    half: bool,
+    slit: f64,
+    len: f64,
+    extra_r: f64,
+    kin: f64,
+    kex: f64,
+    /// coefficients: per geometry update for a joint, per area change for a port
+    open: bool,
+    ap: f64,
+    l: f64,
+    r: f64,
+    kf: f64,
+    kb: f64,
+    u: f64,
+    mom: f64,
+    lprev: f64,
 }
 
 /// Constants of one geometry update.
@@ -196,6 +228,28 @@ impl AirwayNetwork {
         f.lbq = vec![1.0; len];
         f.lub = vec![0.0; len + 1];
         f.glsum = vec![0.0; n];
+        f.sb = f
+            .scalar_br
+            .iter()
+            .map(|&j| {
+                let (a, b) = (self.b_a[j], self.b_b[j]);
+                Sb {
+                    j,
+                    a,
+                    b,
+                    port: self.b_kind[j] == KIND_PORT,
+                    junction: self.is_junction[a] | self.is_junction[b],
+                    half: self.port_half[j],
+                    slit: self.port_slit[j],
+                    len: self.port_len[j],
+                    extra_r: self.port_extra_r[j],
+                    kin: self.port_kin[j],
+                    kex: self.port_kex[j],
+                    ap: f64::NAN,
+                    ..Default::default()
+                }
+            })
+            .collect();
         f.special = Vec::with_capacity(n);
         let nr = self.rad_nodes.len();
         f.rad_h = vec![0.0; nr];
@@ -245,6 +299,11 @@ impl AirwayNetwork {
             self.vol_src1[k] = f.vs1[k] as f64;
             self.vol_src2[k] = f.vs2[k] as f64;
         }
+        for s in &f.sb {
+            self.u[s.j] = s.u;
+            self.mom[s.j] = s.mom;
+            self.l_prev[s.j] = s.lprev;
+        }
         for j in 0..self.n_branches {
             let a = f.link_of[j];
             if a >= 0 {
@@ -274,6 +333,11 @@ impl AirwayNetwork {
             f.wy[k] = self.wall_y[k] as f32;
             f.vs1[k] = self.vol_src1[k] as f32;
             f.vs2[k] = self.vol_src2[k] as f32;
+        }
+        for s in f.sb.iter_mut() {
+            s.u = self.u[s.j];
+            s.mom = self.mom[s.j];
+            s.lprev = self.l_prev[s.j];
         }
         for j in 0..self.n_branches {
             let a = f.link_of[j];
@@ -336,22 +400,28 @@ impl AirwayNetwork {
                 }
             }
         }
-        // series joints between tubes: the f64 step's formulas on the new geometry
+        // series joints between tubes: the f64 step's formulas on the new geometry; the ports'
+        // cached coefficients depend on the geometry too
         let half_rho = 0.5 * RHO;
         let visc = sqrt((RHO * MU * self.viscous_omega) / 2.0) * self.viscous_scale;
-        for &j in &f.joints {
-            let (a, b) = (self.b_a[j], self.b_b[j]);
-            let (aa, ab, ma, mb) = (f.ar[a] as f64, f.ar[b] as f64, f.am[a] as f64, f.am[b] as f64);
-            let a_eff = if ma < mb { ma } else { mb };
-            self.branch_area[j] = a_eff;
-            if (if aa < ab { aa } else { ab }) < self.closed_area || a_eff < self.closed_area {
-                self.g_open[j] = false;
+        let closed = self.closed_area;
+        let symmetric = self.symmetric_kinetic;
+        for sb in f.sb.iter_mut() {
+            if sb.port {
+                sb.ap = f64::NAN;
                 continue;
             }
-            self.g_open[j] = true;
+            let (a, b) = (sb.a, sb.b);
+            let (aa, ab, ma, mb) = (f.ar[a] as f64, f.ar[b] as f64, f.am[a] as f64, f.am[b] as f64);
+            let a_eff = if ma < mb { ma } else { mb };
+            self.branch_area[sb.j] = a_eff;
+            sb.open = !((if aa < ab { aa } else { ab }) < closed || a_eff < closed);
+            if !sb.open {
+                continue;
+            }
             let (ia, ib, ima, imb) = (f.ia[a] as f64, f.ia[b] as f64, f.iam[a] as f64, f.iam[b] as f64);
-            self.g_l[j] = half_rho * (f.hl[a] as f64 + f.hl[b] as f64);
-            self.g_r[j] = 0.5 * visc * (f.hr[a] as f64 + f.hr[b] as f64);
+            sb.l = half_rho * (f.hl[a] as f64 + f.hl[b] as f64);
+            sb.r = 0.5 * visc * (f.hr[a] as f64 + f.hr[b] as f64);
             let (ef, eb) = (ima - ib, imb - ia);
             let mut kf = if ef > 0.0 { half_rho * ef * ef } else { 0.0 };
             let mut kb = if eb > 0.0 { half_rho * eb * eb } else { 0.0 };
@@ -361,13 +431,13 @@ impl AirwayNetwork {
             if ef > 0.0 {
                 kb += 0.1 * half_rho * ef * ef;
             }
-            if self.symmetric_kinetic {
+            if symmetric {
                 let km = if kf > kb { kf } else { kb };
                 kf = km;
                 kb = km;
             }
-            self.g_kf[j] = kf;
-            self.g_kb[j] = kb;
+            sb.kf = kf;
+            sb.kb = kb;
         }
         // junctions: Σ 1/L of the open series branches (the ports add theirs every sample)
         for v in f.glsum.iter_mut() {
@@ -382,10 +452,11 @@ impl AirwayNetwork {
                 }
                 f.lbl[s] as f64
             } else {
-                if !self.g_open[j] {
+                let Some(sb) = f.sb.iter().find(|x| x.j == j) else { continue };
+                if !sb.open {
                     continue;
                 }
-                self.g_l[j]
+                sb.l
             };
             f.glsum[node] += 1.0 / l;
         }
@@ -515,65 +586,62 @@ impl AirwayNetwork {
         let symmetric = self.symmetric_kinetic;
         let energy_safe = self.energy_safe;
         let lin_kin = self.approx & APPROX_KINETIC != 0;
-        for &j in &f.scalar_br {
-            let a = self.b_a[j];
-            let b = self.b_b[j];
-            let l: f64;
-            let r: f64;
-            let mut kf: f64;
-            let mut kb: f64;
-            let series = self.b_kind[j] == KIND_SERIES;
-            if series {
-                if !self.g_open[j] {
-                    self.u[j] = 0.0;
-                    self.mom[j] = 0.0;
-                    continue;
-                }
-                l = self.g_l[j];
-                r = self.g_r[j];
-                kf = self.g_kf[j];
-                kb = self.g_kb[j];
-            } else {
-                self.port_area[j] += self.port_area_step[j];
-                let mut ap = self.port_area[j];
+        let n = self.n_nodes;
+        for s in f.sb.iter_mut() {
+            let (j, a, b) = (s.j, s.a, s.b);
+            if s.port {
+                let mut ap = self.port_area[j] + self.port_area_step[j];
                 if ap < 0.0 {
-                    self.port_area[j] = 0.0;
                     ap = 0.0;
                 }
+                self.port_area[j] = ap;
                 self.branch_area[j] = ap;
                 if ap < closed {
+                    s.u = 0.0;
+                    s.mom = 0.0;
                     self.u[j] = 0.0;
-                    self.mom[j] = 0.0;
                     continue;
                 }
-                let ip = 1.0 / ap;
-                let len = self.port_len[j];
-                let mut ll = RHO * len * ip;
-                if self.port_half[j] {
-                    ll += half_rho * (f.hl[a] as f64 + f.hl[b] as f64);
+                if ap != s.ap {
+                    // a new area or a new geometry: the coefficients again (else last sample's)
+                    let ip = 1.0 / ap;
+                    let mut ll = RHO * s.len * ip;
+                    if s.half {
+                        ll += half_rho * (f.hl[a] as f64 + f.hl[b] as f64);
+                    }
+                    s.l = ll;
+                    let w = s.slit;
+                    let rr = if w > 0.0 { (12.0 * MU * s.len * w * w) * ip * ip * ip } else { visc * 2.0 * sqrt(PI) * s.len * sqrt(ap) * ip * ip };
+                    s.r = rr + s.extra_r;
+                    let ex_f = ip - f.ia[b] as f64;
+                    let ex_b = ip - f.ia[a] as f64;
+                    let kin = s.kin * half_rho * ip * ip;
+                    let mut kf = kin + s.kex * half_rho * (if ex_f > 0.0 { ex_f * ex_f } else { 0.0 });
+                    let mut kb = kin + s.kex * half_rho * (if ex_b > 0.0 { ex_b * ex_b } else { 0.0 });
+                    if symmetric {
+                        let km = if kf > kb { kf } else { kb };
+                        kf = km;
+                        kb = km;
+                    }
+                    s.kf = kf;
+                    s.kb = kb;
+                    s.ap = ap;
                 }
-                l = ll;
-                let w = self.port_slit[j];
-                let mut rr = if w > 0.0 { (12.0 * MU * len * w * w) * ip * ip * ip } else { visc * 2.0 * sqrt(PI) * len * sqrt(ap) * ip * ip };
-                rr += self.port_extra_r[j];
-                r = rr;
-                let ex_f = ip - f.ia[b] as f64;
-                let ex_b = ip - f.ia[a] as f64;
-                let kin = self.port_kin[j] * half_rho * ip * ip;
-                kf = kin + self.port_kex[j] * half_rho * (if ex_f > 0.0 { ex_f * ex_f } else { 0.0 });
-                kb = kin + self.port_kex[j] * half_rho * (if ex_b > 0.0 { ex_b * ex_b } else { 0.0 });
-                if symmetric {
-                    let km = if kf > kb { kf } else { kb };
-                    kf = km;
-                    kb = km;
-                }
+            } else if !s.open {
+                s.u = 0.0;
+                s.mom = 0.0;
+                self.u[j] = 0.0;
+                continue;
             }
-            let lp = self.l_prev[j];
-            let m0 = if energy_safe && l < lp { l * self.u[j] } else { self.mom[j] };
-            let c = f.p[a] as f64 - f.p[b] as f64 + self.psrc[j] + m0 * inv_t;
+            let (l, r, kf, kb) = (s.l, s.r, s.kf, s.kb);
+            let m0 = if energy_safe && l < s.lprev { l * s.u } else { s.mom };
+            debug_assert!(a < n && b < n);
+            // SAFETY: a branch's ends are nodes (finalize checks it) and the node arrays hold n + 4
+            let (pa, pb) = unsafe { (*f.p.get_unchecked(a) as f64, *f.p.get_unchecked(b) as f64) };
+            let c = pa - pb + self.psrc[j] + m0 * inv_t;
             let bq = l * inv_t + r;
             let u = if lin_kin {
-                let up = self.u[j];
+                let up = s.u;
                 let k = if c >= 0.0 { kf } else { kb };
                 c / (bq + k * (if up < 0.0 { -up } else { up }))
             } else if c >= 0.0 {
@@ -583,12 +651,16 @@ impl AirwayNetwork {
             } else {
                 c / bq
             };
+            s.u = u;
+            s.mom = l * u;
+            s.lprev = l;
             self.u[j] = u;
-            self.mom[j] = l * u;
-            self.l_prev[j] = l;
-            f.fs[a] -= u as f32;
-            f.fs[b] += u as f32;
-            if !series && (self.is_junction[a] | self.is_junction[b]) {
+            // SAFETY: as above
+            unsafe {
+                *f.fs.get_unchecked_mut(a) -= u as f32;
+                *f.fs.get_unchecked_mut(b) += u as f32;
+            }
+            if s.port && s.junction {
                 let il = 1.0 / l;
                 self.inv_lsum[a] += il;
                 self.inv_lsum[b] += il;
