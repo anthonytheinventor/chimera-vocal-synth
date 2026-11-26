@@ -210,6 +210,10 @@ pub struct HumanVoice {
     /// internal samples per control step
     ctrl_every: usize,
     ctrl_counter: i64,
+    /// The tract's geometry (anatomy → areas) every this many control steps, the airway gliding
+    /// between (MPC port: the anatomy was about a third of the voice on the 32-bit MPC). 1 = every step.
+    anat_every: usize,
+    anat_phase: usize,
     /// breath gate 0..1 (note on/off)
     pub gate: f64,
     gate_target: f64,
@@ -283,6 +287,8 @@ impl HumanVoice {
             dec: Decimator::new(m),
             ctrl_every: 64 * m,
             ctrl_counter: 0,
+            anat_every: 1,
+            anat_phase: 0,
             gate: 0.0,
             gate_target: 0.0,
             score_breath_hold: 0.0,
@@ -368,6 +374,12 @@ impl HumanVoice {
     /// Cancel scheduled gestures (speech stops; the voice returns to the performer's posture).
     pub fn cancel_score(&mut self) {
         self.score.clear();
+    }
+
+    /// Compute the tract's geometry every `n` control steps (1 = every step), gliding between.
+    pub fn set_anat_every(&mut self, n: usize) {
+        self.anat_every = n.max(1);
+        self.anat_phase = 0;
     }
 
     /// breath/voice on (1) or off (0); intermediate values scale the pressure
@@ -553,13 +565,17 @@ impl HumanVoice {
         }
         self.clock += dt;
         // contact constraint on the frame computed anyway; re-apply only if a correction was made
-        let x = self.artic.x;
-        self.airway.apply(&x, dt);
-        if self.enforce_contacts() {
+        if self.anat_phase == 0 {
+            let n = self.anat_every;
             let x = self.artic.x;
-            self.airway.reapply(&x);
+            self.airway.apply(&x, dt * n as f64);
+            if self.enforce_contacts() {
+                let x = self.artic.x;
+                self.airway.reapply(&x);
+            }
+            self.airway.net.begin_block(self.ctrl_every * n);
         }
-        self.airway.net.begin_block(self.ctrl_every);
+        self.anat_phase = (self.anat_phase + 1) % self.anat_every;
         self.ctrl_counter = self.ctrl_every as i64;
         // breath: fast attack, slower release; a speaking score breathes on its own
         // a negative breath gesture (ingressive: inward K snares, gasps) overrides the performer's breath
