@@ -71,6 +71,13 @@ pub fn cbrt(x: f64) -> f64 {
 pub fn hypot(x: f64, y: f64) -> f64 {
     libm::hypot(x, y)
 }
+/// `sqrt(x² + y²)` with the hardware square root: for geometry, where the inputs are centimetres
+/// and neither overflow nor libm's last-bit rounding matters. libm's `hypot` is a software routine
+/// that cost the 32-bit MPC about a fifth of the voice (MPC port).
+#[inline(always)]
+pub fn hyp(x: f64, y: f64) -> f64 {
+    (x * x + y * y).sqrt()
+}
 #[inline(always)]
 pub fn sinh(x: f64) -> f64 {
     libm::sinh(x)

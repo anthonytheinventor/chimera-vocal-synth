@@ -15,7 +15,7 @@
 //! tract's own buffers, so a voice computing a frame per control step allocates nothing once warm.
 
 use super::geom::{Polyline, Vec2, add, arc, bezier2, bezier3, catmull_rom, dist, lerp_v, norm, polar, ray_crossings, ray_polyline, rotate_about, scale, sub, tangent_angle, v};
-use crate::math::{PI, atan2, clamp, cos, hypot, js_max, js_min, lerp, pow, sin, smoothstep, sqrt};
+use crate::math::{PI, atan2, clamp, cos, hyp as hypot, js_max, js_min, lerp, pow, sin, smoothstep, sqrt};
 use serde::{Deserialize, Serialize};
 
 /// Articulator state (template coordinates, cm, unless noted).
@@ -1431,9 +1431,9 @@ fn project_on(pl: &Polyline, cum: &[f64], px: f64, py: f64) -> Projection {
             t
         };
         let (qx, qy) = (ax + ex * t, ay + ey * t);
-        let d = hypot(px - qx, py - qy);
-        if d < best {
-            best = d;
+        let d2 = (px - qx) * (px - qx) + (py - qy) * (py - qy);
+        if d2 < best {
+            best = d2;
             bs = cum[i] + t * sqrt(l2);
             bx = qx;
             by = qy;
@@ -1442,6 +1442,7 @@ fn project_on(pl: &Polyline, cum: &[f64], px: f64, py: f64) -> Projection {
             bseg = i;
         }
     }
+    let best = best.sqrt();
     Projection { s: bs, dist: best, signed: sign * best, x: bx, y: by, seg: bseg }
 }
 

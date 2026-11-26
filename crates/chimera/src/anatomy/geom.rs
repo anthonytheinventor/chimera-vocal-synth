@@ -1,7 +1,7 @@
 //! 2D geometry helpers for articulatory models. Builders that produce point lists write into a
 //! caller's `Vec` (cleared first) so per-control-step geometry allocates nothing once warm.
 
-use crate::math::{acos, atan2, cos, hypot, sin};
+use crate::math::{acos, atan2, cos, hyp as hypot, sin};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
