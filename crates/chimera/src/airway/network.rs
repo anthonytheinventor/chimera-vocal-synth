@@ -215,6 +215,10 @@ pub struct NoiseSource {
     pub level: f64,
 }
 
+/// [`AirwayNetwork::approx`] bits (MPC port).
+pub const APPROX_WALLS: u32 = 1;
+pub const APPROX_KINETIC: u32 = 2;
+
 #[derive(Clone, Debug)]
 pub struct AirwayNetwork {
     pub fs: f64,
@@ -281,6 +285,11 @@ pub struct AirwayNetwork {
     g_tc: Vec<f64>,
     wall_num: Vec<f64>,
     wall_den: Vec<f64>,
+    wall_inv_den: Vec<f64>,
+    /// MPC port: cheaper, inexact arithmetic in the step, a bit set: APPROX_WALLS multiplies by
+    /// the walls' reciprocal denominators, APPROX_KINETIC linearizes the branches' kinetic loss
+    /// about the last flow (no square root). 0 (the default) is the exact step.
+    pub approx: u32,
     /// current section length (cm)
     pub dx: Vec<f64>,
     dx_target: Vec<f64>,
@@ -408,6 +417,8 @@ impl AirwayNetwork {
             g_tc: Vec::new(),
             wall_num: Vec::new(),
             wall_den: Vec::new(),
+            wall_inv_den: Vec::new(),
+            approx: 0,
             symmetric_kinetic: false,
             dx: Vec::new(),
             dx_target: Vec::new(),
@@ -674,6 +685,7 @@ impl AirwayNetwork {
             self.wall_num[k] = self.wall_m[k] * self.inv_t - 0.5 * self.wall_r[k];
             self.wall_den[k] = self.wall_m[k] * self.inv_t + 0.5 * self.wall_r[k];
         }
+        self.wall_inv_den = self.wall_den.iter().map(|d| 1.0 / d).collect();
         self.check_cfl();
     }
 
@@ -1106,6 +1118,7 @@ impl AirwayNetwork {
 
         // 3) branches
         let enable_energy_safe = self.energy_safe;
+        let lin_kin = self.approx & APPROX_KINETIC != 0;
         {
             let inv_a = &self.inv_a[..n];
             let half_l = &self.half_l[..n];
@@ -1179,7 +1192,12 @@ impl AirwayNetwork {
                 let m0 = if enable_energy_safe && l < lp { l * u_arr[j] } else { mom[j] };
                 let c = p[a] - p[b] + psrc[j] + m0 * inv_t;
                 let bq = l * inv_t + r;
-                let u = if c >= 0.0 {
+                let u = if lin_kin {
+                    // kinetic loss linearized about the last flow: k·|u|·u ≈ k·|u_prev|·u
+                    let up = u_arr[j];
+                    let k = if c >= 0.0 { kf } else { kb };
+                    c / (bq + k * (if up < 0.0 { -up } else { up }))
+                } else if c >= 0.0 {
                     if kf > 0.0 { (2.0 * c) / (bq + sqrt(bq * bq + 4.0 * kf * c)) } else { c / bq }
                 } else if kb > 0.0 {
                     (2.0 * c) / (bq + sqrt(bq * bq - 4.0 * kb * c))
@@ -1203,6 +1221,8 @@ impl AirwayNetwork {
         let mut wall_rad_sum = 0.0;
         {
             let (has_wall, wall_num, wall_den, wall_k, wall_rad) = (&self.has_wall[..n], &self.wall_num[..n], &self.wall_den[..n], &self.wall_k[..n], &self.wall_rad[..n]);
+            let wall_inv_den = &self.wall_inv_den[..n];
+            let recip = self.approx & APPROX_WALLS != 0;
             let (wall_v, wall_y, wall_u) = (&mut self.wall_v[..n], &mut self.wall_y[..n], &mut self.wall_u[..n]);
             let (p, g_wall_s) = (&self.p[..n], &self.g_wall_s[..n]);
             let flow_sum = &mut self.flow_sum[..n];
@@ -1210,7 +1230,8 @@ impl AirwayNetwork {
                 if !has_wall[k] {
                     continue;
                 }
-                let v = (wall_num[k] * wall_v[k] + p[k] - wall_k[k] * wall_y[k]) / wall_den[k];
+                let num = wall_num[k] * wall_v[k] + p[k] - wall_k[k] * wall_y[k];
+                let v = if recip { num * wall_inv_den[k] } else { num / wall_den[k] };
                 wall_v[k] = v;
                 wall_y[k] += t * v;
                 let uw = g_wall_s[k] * v;
