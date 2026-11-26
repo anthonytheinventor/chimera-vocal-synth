@@ -274,6 +274,13 @@ pub struct AirwayNetwork {
     g_r: Vec<f64>,
     g_kf: Vec<f64>,
     g_kb: Vec<f64>,
+    /// per node, cached at each geometry update: wall surface (perimeter·√A·Δ), compliance V/ρc²
+    /// and T/C; and the wall update's constant coefficients
+    g_wall_s: Vec<f64>,
+    g_c: Vec<f64>,
+    g_tc: Vec<f64>,
+    wall_num: Vec<f64>,
+    wall_den: Vec<f64>,
     /// current section length (cm)
     pub dx: Vec<f64>,
     dx_target: Vec<f64>,
@@ -396,6 +403,11 @@ impl AirwayNetwork {
             g_r: Vec::new(),
             g_kf: Vec::new(),
             g_kb: Vec::new(),
+            g_wall_s: Vec::new(),
+            g_c: Vec::new(),
+            g_tc: Vec::new(),
+            wall_num: Vec::new(),
+            wall_den: Vec::new(),
             symmetric_kinetic: false,
             dx: Vec::new(),
             dx_target: Vec::new(),
@@ -629,6 +641,9 @@ impl AirwayNetwork {
         self.g_r = zf(b);
         self.g_kf = zf(b);
         self.g_kb = zf(b);
+        self.g_wall_s = zf(n);
+        self.g_c = zf(n);
+        self.g_tc = zf(n);
         for j in 0..b {
             if let Some(s) = self.port_specs[j] {
                 self.port_area[j] = s.area;
@@ -652,6 +667,12 @@ impl AirwayNetwork {
             let a = js_max(self.area[k], self.min_node_area);
             self.vol[k] = a * self.dx[k];
             self.inv_a[k] = 1.0 / js_max(self.area[k], 1e-6);
+        }
+        self.wall_num = zf(n);
+        self.wall_den = zf(n);
+        for k in 0..n {
+            self.wall_num[k] = self.wall_m[k] * self.inv_t - 0.5 * self.wall_r[k];
+            self.wall_den[k] = self.wall_m[k] * self.inv_t + 0.5 * self.wall_r[k];
         }
         self.check_cfl();
     }
@@ -1010,6 +1031,20 @@ impl AirwayNetwork {
                     }
                 }
             }
+            {
+                // per-node values the wall and node updates take from the geometry (same operations
+                // as there, so the same bits)
+                let (area, sqrt_a, dx, vol, wall_perim) = (&self.area[..n], &self.sqrt_a[..n], &self.dx[..n], &self.vol[..n], &self.wall_perim[..n]);
+                let (g_wall_s, g_c, g_tc) = (&mut self.g_wall_s[..n], &mut self.g_c[..n], &mut self.g_tc[..n]);
+                let sq_min = sqrt(min_a);
+                for k in 0..n {
+                    let sa = if area[k] > min_a { sqrt_a[k] } else { sq_min };
+                    g_wall_s[k] = wall_perim[k] * sa * dx[k];
+                    let c = vol[k] / RHO_C2;
+                    g_c[k] = c;
+                    g_tc[k] = t / c;
+                }
+            }
         }
         self.geo_phase += 1;
         if self.geo_phase >= self.geo_every {
@@ -1138,21 +1173,18 @@ impl AirwayNetwork {
         // 4) walls (velocity at half step from p(n), displacement integrates)
         let mut wall_rad_sum = 0.0;
         {
-            let (has_wall, wall_m, wall_r, wall_k, wall_rad) = (&self.has_wall[..n], &self.wall_m[..n], &self.wall_r[..n], &self.wall_k[..n], &self.wall_rad[..n]);
+            let (has_wall, wall_num, wall_den, wall_k, wall_rad) = (&self.has_wall[..n], &self.wall_num[..n], &self.wall_den[..n], &self.wall_k[..n], &self.wall_rad[..n]);
             let (wall_v, wall_y, wall_u) = (&mut self.wall_v[..n], &mut self.wall_y[..n], &mut self.wall_u[..n]);
-            let (p, area, sqrt_a, wall_perim, dx) = (&self.p[..n], &self.area[..n], &self.sqrt_a[..n], &self.wall_perim[..n], &self.dx[..n]);
+            let (p, g_wall_s) = (&self.p[..n], &self.g_wall_s[..n]);
             let flow_sum = &mut self.flow_sum[..n];
             for k in 0..n {
                 if !has_wall[k] {
                     continue;
                 }
-                let m = wall_m[k];
-                let r = wall_r[k];
-                let v = ((m * inv_t - 0.5 * r) * wall_v[k] + p[k] - wall_k[k] * wall_y[k]) / (m * inv_t + 0.5 * r);
+                let v = (wall_num[k] * wall_v[k] + p[k] - wall_k[k] * wall_y[k]) / wall_den[k];
                 wall_v[k] = v;
                 wall_y[k] += t * v;
-                let sa = if area[k] > min_a { sqrt_a[k] } else { sqrt(min_a) };
-                let uw = wall_perim[k] * sa * dx[k] * v;
+                let uw = g_wall_s[k] * v;
                 wall_u[k] = uw;
                 flow_sum[k] -= uw;
                 wall_rad_sum += uw * wall_rad[k];
@@ -1165,7 +1197,8 @@ impl AirwayNetwork {
         let cl = self.closed_area;
         let junction_floor = self.enable_junction_floor;
         {
-            let (fixed, area, amin, rad_of, vol, is_junction) = (&self.fixed[..n], &self.area[..n], &self.amin[..n], &self.rad_of[..n], &self.vol[..n], &self.is_junction[..n]);
+            let (fixed, area, amin, rad_of, is_junction) = (&self.fixed[..n], &self.area[..n], &self.amin[..n], &self.rad_of[..n], &self.is_junction[..n]);
+            let (g_c, g_tc) = (&self.g_c[..n], &self.g_tc[..n]);
             let (inv_lsum, flow_sum) = (&self.inv_lsum[..n], &self.flow_sum[..n]);
             let (nbr_start, nbr_list) = (&self.nbr_start[..], &self.nbr_list[..]);
             let p = &mut self.p[..n];
@@ -1206,17 +1239,19 @@ impl AirwayNetwork {
                     }
                     continue;
                 }
-                let mut c = vol[k] / RHO_C2;
+                let mut c = g_c[k];
+                let mut tc = g_tc[k];
                 // junction stability: local breathing mode ω² ≈ ΣL⁻¹/C must satisfy T²ω² ≤ 2.4
                 if is_junction[k] && junction_floor {
                     let c_min = (t2 * inv_lsum[k]) / 2.4;
                     if c < c_min {
                         c = c_min;
+                        tc = t / c;
                     }
                 }
                 let r = rad_of[k];
                 if r < 0 {
-                    p[k] += (t / c) * flow_sum[k];
+                    p[k] += tc * flow_sum[k];
                 } else {
                     let r = r as usize;
                     let a = if area[k] > 1e-4 { area[k] } else { 1e-4 };
