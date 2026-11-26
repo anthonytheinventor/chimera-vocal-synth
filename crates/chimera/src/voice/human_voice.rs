@@ -217,6 +217,11 @@ pub struct HumanVoice {
     /// MPC port: no breath, no score and a silent airway: the samples are zeros and the airway,
     /// the folds and the tract geometry are not computed until breath or a score returns
     idle: bool,
+    /// MPC port: recompute the geometry in the same step after a contact correction (default);
+    /// off, the corrected articulators take effect at the next geometry step
+    contact_reapply: bool,
+    /// MPC port: how many geometry steps recomputed after a contact correction (diagnostic)
+    pub reapplies: u64,
     /// breath gate 0..1 (note on/off)
     pub gate: f64,
     gate_target: f64,
@@ -299,6 +304,8 @@ impl HumanVoice {
             anat_every: 1,
             anat_phase: 0,
             idle: false,
+            contact_reapply: true,
+            reapplies: 0,
             gate: 0.0,
             gate_target: 0.0,
             score_breath_hold: 0.0,
@@ -397,6 +404,12 @@ impl HumanVoice {
     }
 
     /// Compute the tract's geometry every `n` control steps (1 = every step), gliding between.
+    /// Whether a contact correction recomputes the geometry in the same step (default true; MPC
+    /// port: false saves that second geometry pass, the correction applying one geometry step later).
+    pub fn set_contact_reapply(&mut self, on: bool) {
+        self.contact_reapply = on;
+    }
+
     pub fn set_anat_every(&mut self, n: usize) {
         self.anat_every = n.max(1);
         self.anat_phase = 0;
@@ -599,9 +612,10 @@ impl HumanVoice {
             let n = self.anat_every;
             let x = self.artic.x;
             self.airway.apply(&x, dt * n as f64);
-            if self.enforce_contacts() {
+            if self.enforce_contacts() && self.contact_reapply {
                 let x = self.artic.x;
                 self.airway.reapply(&x);
+                self.reapplies += 1;
             }
             self.airway.net.begin_block(self.ctrl_every * n);
         }
