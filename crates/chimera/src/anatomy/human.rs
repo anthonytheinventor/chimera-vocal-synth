@@ -575,6 +575,8 @@ struct Scratch {
     cum: Vec<f64>,
     tip_pts: Vec<Vec2>,
     outline: Polyline,
+    /// box index of the closed tongue outline for [`signed_gap_ix`] (rebuilt each frame)
+    outline_box: Vec<[f64; 4]>,
 }
 
 /// Room reserved in every point buffer: the outlines' lengths vary with the posture (how much of
@@ -610,6 +612,7 @@ impl Scratch {
             cum: Vec::with_capacity(POINTS),
             tip_pts: pts(),
             outline: line(),
+            outline_box: Vec::with_capacity(2 * POINTS / BOX_SEGS + 2),
         }
     }
 }
@@ -1109,8 +1112,8 @@ impl HumanVocalTract {
         sc.tip_pts.clear();
         sc.tip_pts.extend_from_slice(&sc.blade[2..]);
         sc.tip_pts.extend_from_slice(&sc.under[1..3]);
-        let tip_c = closest_approach(roof, cum, &sc.tip_pts);
-        let body_c = closest_approach(roof, cum, &sc.arc_pts);
+        let tip_c = closest_approach(roof, &sc.roof_box, cum, &sc.tip_pts);
+        let body_c = closest_approach(roof, &sc.roof_box, cum, &sc.arc_pts);
         self.contact_tip = tip_c.0;
         self.contact_body = body_c.0;
         self.contact_tip_n = tip_c.1;
@@ -1129,7 +1132,9 @@ impl HumanVocalTract {
             outl.append(&floor, true);
             outl.push(sc.root[0]);
             let outl = &*outl;
-            let tongue_gap = |x: f64, y: f64| signed_gap(outl, x, y);
+            build_boxes(outl, &mut sc.outline_box);
+            let outl_box = &sc.outline_box;
+            let tongue_gap = |x: f64, y: f64| signed_gap_ix(outl, outl_box, x, y);
             // Each roof ray takes the narrowest gap along its own stretch of roof: ±1 mm, so the rays
             // near a contact seal together and open together (a sharp burst), widening to ±2 mm while
             // the tongue is pressed in, because the tip's contact on the alveolar ridge is narrower
@@ -1459,15 +1464,44 @@ fn project_on(pl: &Polyline, cum: &[f64], px: f64, py: f64) -> Projection {
 
 /// [`project_on`] with a box index (MPC port): a run of segments is skipped when even its bounding
 /// box is farther than the best distance so far (with a margin for rounding), so the nearest
-/// segment, and every value computed from it, is the scan's.
+/// segment, and every value computed from it, is the scan's. The bound starts at the smallest
+/// distance in the nearest box (a distance some segment has, so never below the true minimum):
+/// the scan itself still runs in order, so a tie goes to the first segment as before.
 fn project_on_ix(pl: &Polyline, boxes: &[[f64; 4]], cum: &[f64], px: f64, py: f64) -> Projection {
     let mut best = f64::INFINITY;
     let (mut bs, mut bx, mut by, mut sign, mut bseg) = (0.0, 0.0, 0.0, 1.0, 0usize);
     let nseg = pl.xs.len().saturating_sub(1);
-    for (c, b) in boxes.iter().enumerate() {
+    let box_d2 = |b: &[f64; 4]| {
         let gx = if px < b[0] { b[0] - px } else if px > b[2] { px - b[2] } else { 0.0 };
         let gy = if py < b[1] { b[1] - py } else if py > b[3] { py - b[3] } else { 0.0 };
-        if gx * gx + gy * gy > best * (1.0 + 1e-9) + 1e-18 {
+        gx * gx + gy * gy
+    };
+    let (mut near, mut near_d) = (0usize, f64::INFINITY);
+    for (c, b) in boxes.iter().enumerate() {
+        let d = box_d2(b);
+        if d < near_d {
+            near_d = d;
+            near = c;
+        }
+    }
+    let mut seed = f64::INFINITY;
+    for i in near * BOX_SEGS..(near * BOX_SEGS + BOX_SEGS).min(nseg) {
+        let (ax, ay) = (pl.xs[i], pl.ys[i]);
+        let (ex, ey) = (pl.xs[i + 1] - ax, pl.ys[i + 1] - ay);
+        let l2 = ex * ex + ey * ey;
+        if l2 < 1e-12 {
+            continue;
+        }
+        let t = clamp(((px - ax) * ex + (py - ay) * ey) / l2, 0.0, 1.0);
+        let (qx, qy) = (ax + ex * t, ay + ey * t);
+        let d2 = (px - qx) * (px - qx) + (py - qy) * (py - qy);
+        if d2 < seed {
+            seed = d2;
+        }
+    }
+    for (c, b) in boxes.iter().enumerate() {
+        let bound = if best < seed { best } else { seed };
+        if box_d2(b) > bound * (1.0 + 1e-9) + 1e-18 {
             continue;
         }
         let i0 = c * BOX_SEGS;
@@ -1505,17 +1539,18 @@ fn project_on_ix(pl: &Polyline, boxes: &[[f64; 4]], cum: &[f64], px: f64, py: f6
 
 /// The point at arc length s along a polyline.
 fn point_along(pl: &Polyline, cum: &[f64], s: f64) -> Vec2 {
-    let mut i = 0usize;
-    while i + 2 < cum.len() && cum[i + 1] < s {
-        i += 1;
-    }
+    // the first i with cum[i + 1] >= s, at most len - 2 (cum never decreases: a binary search
+    // finds the scan's i; MPC port)
+    let i = if cum.len() > 2 { cum[1..cum.len() - 1].partition_point(|&c| c < s) } else { 0 };
     let l = cum[i + 1] - cum[i];
     let u = if l > 1e-9 { clamp((s - cum[i]) / l, 0.0, 1.0) } else { 0.0 };
     v(pl.xs[i] + (pl.xs[i + 1] - pl.xs[i]) * u, pl.ys[i] + (pl.ys[i + 1] - pl.ys[i]) * u)
 }
 
 /// Distance from a point to a closed polygon's boundary (its last point repeats its first),
-/// negative inside (even-odd rule), in one pass over the edges.
+/// negative inside (even-odd rule), in one pass over the edges. (The voice uses
+/// [`signed_gap_ix`]; this scan is its reference in the tests.)
+#[cfg_attr(not(test), allow(dead_code))]
 fn signed_gap(pl: &Polyline, px: f64, py: f64) -> f64 {
     let mut best = f64::INFINITY;
     let mut inside = false;
@@ -1545,12 +1580,88 @@ fn signed_gap(pl: &Polyline, px: f64, py: f64) -> f64 {
     if inside { -d } else { d }
 }
 
+/// The distance and crossing parts of [`signed_gap`] over segments i0..i1: the smallest squared
+/// distance is folded into `best` when `dist`, and each edge crossing the leftward ray from the
+/// point flips `inside` when `cross` (the same operations, so the same bits).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn gap_run(xs: &[f64], ys: &[f64], i0: usize, i1: usize, px: f64, py: f64, dist: bool, cross: bool, best: &mut f64, inside: &mut bool) {
+    for i in i0..i1 {
+        let (ax, ay, bx, by) = (xs[i], ys[i], xs[i + 1], ys[i + 1]);
+        let (ex, ey) = (bx - ax, by - ay);
+        if dist {
+            let l2 = ex * ex + ey * ey;
+            let mut t = if l2 > 1e-12 { ((px - ax) * ex + (py - ay) * ey) / l2 } else { 0.0 };
+            t = if t < 0.0 {
+                0.0
+            } else if t > 1.0 {
+                1.0
+            } else {
+                t
+            };
+            let (dx, dy) = (px - ax - ex * t, py - ay - ey * t);
+            let d2 = dx * dx + dy * dy;
+            if d2 < *best {
+                *best = d2;
+            }
+        }
+        if cross && (ay > py) != (by > py) && px < ax + ((py - ay) * ex) / ey {
+            *inside = !*inside;
+        }
+    }
+}
+
+/// [`signed_gap`] with a box index from [`build_boxes`] (MPC port), the same value: the nearest
+/// box is scanned first, then a box's distances are skipped when even the box is farther than the
+/// best so far (with a margin for rounding), and its crossing tests when every point of it is on
+/// one side of the point's height (no edge in it can cross: the test's own comparison, so exact).
+/// The minimum and the crossing parity do not depend on the order of the edges.
+fn signed_gap_ix(pl: &Polyline, boxes: &[[f64; 4]], px: f64, py: f64) -> f64 {
+    let (xs, ys) = (&pl.xs[..], &pl.ys[..]);
+    let nseg = xs.len().saturating_sub(1);
+    let box_d2 = |b: &[f64; 4]| {
+        let gx = if px < b[0] { b[0] - px } else if px > b[2] { px - b[2] } else { 0.0 };
+        let gy = if py < b[1] { b[1] - py } else if py > b[3] { py - b[3] } else { 0.0 };
+        gx * gx + gy * gy
+    };
+    let (mut near, mut near_d) = (0usize, f64::INFINITY);
+    for (c, b) in boxes.iter().enumerate() {
+        let d = box_d2(b);
+        if d < near_d {
+            near_d = d;
+            near = c;
+        }
+    }
+    // an edge whose both ends are left of the point by a margin cannot pass the crossing test
+    // (its crossing lies between its ends, give or take rounding)
+    let x_left = px - 1e-9 * (1.0 + px.abs());
+    let mut best = f64::INFINITY;
+    let mut inside = false;
+    for c in 0..boxes.len() {
+        let k = if c == 0 { near } else if c == near { 0 } else { c };
+        let b = &boxes[k];
+        let i0 = k * BOX_SEGS;
+        let i1 = (i0 + BOX_SEGS).min(nseg);
+        let dist = box_d2(b) <= best * (1.0 + 1e-9) + 1e-18;
+        let cross = !(b[1] > py || b[3] <= py || b[2] < x_left);
+        if dist && cross {
+            gap_run(xs, ys, i0, i1, px, py, true, true, &mut best, &mut inside);
+        } else if dist {
+            gap_run(xs, ys, i0, i1, px, py, true, false, &mut best, &mut inside);
+        } else if cross {
+            gap_run(xs, ys, i0, i1, px, py, false, true, &mut best, &mut inside);
+        }
+    }
+    let d = sqrt(best);
+    if inside { -d } else { d }
+}
+
 /// Closest approach of a set of tissue points to the roof: signed gap δ (negative = pressed in) and the roof normal there.
-fn closest_approach(pl: &Polyline, cum: &[f64], pts: &[Vec2]) -> (f64, Vec2) {
+fn closest_approach(pl: &Polyline, boxes: &[[f64; 4]], cum: &[f64], pts: &[Vec2]) -> (f64, Vec2) {
     let mut d = f64::INFINITY;
     let mut seg = 0usize;
     for p in pts {
-        let pr = project_on(pl, cum, p.x, p.y);
+        let pr = project_on_ix(pl, boxes, cum, p.x, p.y);
         if pr.signed < d {
             d = pr.signed;
             seg = pr.seg;
@@ -1578,4 +1689,98 @@ pub fn clamp_to_wall(points: &[Vec2], wall: &[Vec2]) -> Vec<Vec2> {
             if pr.signed < 0.0 && pr.dist < 1.5 { v(pr.x, pr.y) } else { *p }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod box_index_tests {
+    //! The box-indexed queries (MPC port) give the scans' results bit for bit.
+    use super::*;
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> f64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    /// A wobbly closed outline of n points (last repeats first), like the tongue's
+    fn outline(r: &mut Lcg, n: usize) -> Polyline {
+        let mut pl = Polyline::with_capacity(n + 1);
+        for i in 0..n {
+            let a = 2.0 * PI * i as f64 / n as f64;
+            let rad = 2.0 + 0.6 * sin(3.0 * a) + 0.3 * r.next();
+            pl.push(v(rad * cos(a), 0.7 * rad * sin(a)));
+        }
+        let (x0, y0) = (pl.xs[0], pl.ys[0]);
+        pl.push(v(x0, y0));
+        pl
+    }
+
+    fn cum_of(pl: &Polyline) -> Vec<f64> {
+        let mut c = vec![0.0; pl.xs.len()];
+        for i in 1..pl.xs.len() {
+            c[i] = c[i - 1] + hypot(pl.xs[i] - pl.xs[i - 1], pl.ys[i] - pl.ys[i - 1]);
+        }
+        c
+    }
+
+    /// query points: random ones near and far, the vertices themselves, and points on a vertex's height
+    fn points(r: &mut Lcg, pl: &Polyline) -> Vec<(f64, f64)> {
+        let mut q: Vec<(f64, f64)> = (0..400).map(|_| (6.0 * r.next() - 3.0, 5.0 * r.next() - 2.5)).collect();
+        for i in 0..pl.xs.len() {
+            q.push((pl.xs[i], pl.ys[i]));
+            q.push((pl.xs[i] + 0.3 * r.next() - 0.15, pl.ys[i]));
+        }
+        q
+    }
+
+    #[test]
+    fn signed_gap_ix_matches_the_scan() {
+        let mut r = Lcg(7);
+        for n in [5, 9, 40, 130, 250] {
+            let pl = outline(&mut r, n);
+            let mut boxes = Vec::new();
+            build_boxes(&pl, &mut boxes);
+            for (x, y) in points(&mut r, &pl) {
+                assert_eq!(signed_gap_ix(&pl, &boxes, x, y).to_bits(), signed_gap(&pl, x, y).to_bits(), "n {n} at ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn project_on_ix_matches_the_scan() {
+        let mut r = Lcg(11);
+        for n in [5, 9, 40, 130, 250] {
+            let pl = outline(&mut r, n);
+            let cum = cum_of(&pl);
+            let mut boxes = Vec::new();
+            build_boxes(&pl, &mut boxes);
+            for (x, y) in points(&mut r, &pl) {
+                let (a, b) = (project_on_ix(&pl, &boxes, &cum, x, y), project_on(&pl, &cum, x, y));
+                assert_eq!((a.s.to_bits(), a.dist.to_bits(), a.signed.to_bits(), a.x.to_bits(), a.y.to_bits(), a.seg), (b.s.to_bits(), b.dist.to_bits(), b.signed.to_bits(), b.x.to_bits(), b.y.to_bits(), b.seg), "n {n} at ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn point_along_finds_the_scans_segment() {
+        let mut r = Lcg(13);
+        let pl = outline(&mut r, 60);
+        let cum = cum_of(&pl);
+        let total = cum[cum.len() - 1];
+        let mut ss: Vec<f64> = (0..500).map(|_| (1.2 * r.next() - 0.1) * total).collect();
+        ss.extend_from_slice(&cum);
+        for s in ss {
+            let mut i = 0usize;
+            while i + 2 < cum.len() && cum[i + 1] < s {
+                i += 1;
+            }
+            let l = cum[i + 1] - cum[i];
+            let u = if l > 1e-9 { clamp((s - cum[i]) / l, 0.0, 1.0) } else { 0.0 };
+            let want = v(pl.xs[i] + (pl.xs[i + 1] - pl.xs[i]) * u, pl.ys[i] + (pl.ys[i + 1] - pl.ys[i]) * u);
+            let got = point_along(&pl, &cum, s);
+            assert_eq!((got.x.to_bits(), got.y.to_bits()), (want.x.to_bits(), want.y.to_bits()), "s {s}");
+        }
+    }
 }

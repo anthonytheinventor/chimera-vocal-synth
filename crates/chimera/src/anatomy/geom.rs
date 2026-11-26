@@ -102,7 +102,7 @@ impl Polyline {
 }
 
 /// Segments per bounding box in a polyline's box index (see [`build_boxes`]).
-pub const BOX_SEGS: usize = 16;
+pub const BOX_SEGS: usize = 8;
 
 /// A box index of a polyline for the `*_ix` queries (MPC port): the bounding box
 /// `[min x, min y, max x, max y]` of each run of `BOX_SEGS` segments. A query skips a box only
