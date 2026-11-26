@@ -850,6 +850,35 @@ impl AirwayNetwork {
         core::mem::swap(&mut self.noise, &mut self.noise_next);
     }
 
+    /// True when nothing in the network is still sounding: every pressure (but the fixed ones),
+    /// flow and wall-source state is below about -140 dB of a voiced level (MPC port: idle test).
+    pub fn quiet(&self) -> bool {
+        let n = self.n_nodes;
+        for k in 0..n {
+            if (!self.fixed[k] && self.p[k].abs() > 1e-4) || self.vol_src2[k].abs() > 1e-9 || self.wall_v[k].abs() > 1e-9 {
+                return false;
+            }
+        }
+        self.u[..self.n_branches].iter().all(|u| u.abs() <= 1e-7)
+    }
+
+    /// Zero every sounding state (pressures but the fixed ones, flows, walls, sources, radiation,
+    /// noise filters): the voice resumes from silence (MPC port: entering idle).
+    pub fn silence(&mut self) {
+        self.flush_state();
+        self.wall_y.fill(0.0);
+        self.vol_src1.fill(0.0);
+        self.vol_src2.fill(0.0);
+        self.rad_u.fill(0.0);
+        self.rad_prev_total = 0.0;
+        for s in self.noise.iter_mut() {
+            s.hp = 0.0;
+            s.lp1 = 0.0;
+            s.lp2 = 0.0;
+            s.level = 0.0;
+        }
+    }
+
     fn flush_state(&mut self) {
         for k in 0..self.n_nodes {
             if !self.fixed[k] {

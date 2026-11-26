@@ -214,6 +214,9 @@ pub struct HumanVoice {
     /// between (MPC port: the anatomy was about a third of the voice on the 32-bit MPC). 1 = every step.
     anat_every: usize,
     anat_phase: usize,
+    /// MPC port: no breath, no score and a silent airway: the samples are zeros and the airway,
+    /// the folds and the tract geometry are not computed until breath or a score returns
+    idle: bool,
     /// breath gate 0..1 (note on/off)
     pub gate: f64,
     gate_target: f64,
@@ -289,6 +292,7 @@ impl HumanVoice {
             ctrl_counter: 0,
             anat_every: 1,
             anat_phase: 0,
+            idle: false,
             gate: 0.0,
             gate_target: 0.0,
             score_breath_hold: 0.0,
@@ -381,6 +385,11 @@ impl HumanVoice {
         self.airway.net.geo_every = n.max(1);
     }
 
+    /// True while the voice is idle (silent and not computing; see `idle`).
+    pub fn is_idle(&self) -> bool {
+        self.idle
+    }
+
     /// Compute the tract's geometry every `n` control steps (1 = every step), gliding between.
     pub fn set_anat_every(&mut self, n: usize) {
         self.anat_every = n.max(1);
@@ -458,6 +467,10 @@ impl HumanVoice {
                     self.control();
                 }
                 self.ctrl_counter -= 1;
+                if self.idle {
+                    *o = 0.0;
+                    continue;
+                }
                 let net = &mut self.airway.net;
                 self.p_lung_now += self.p_lung_step;
                 // the port's resistance is for sound: below its corner the lungs give back what it
@@ -570,6 +583,12 @@ impl HumanVoice {
         }
         self.clock += dt;
         // contact constraint on the frame computed anyway; re-apply only if a correction was made
+        let quiet_inputs = self.gate_target == 0.0 && self.score.size() == 0;
+        if self.idle && quiet_inputs {
+            // idle: nothing sounds and nothing asks to; the geometry waits for the next sound
+            self.ctrl_counter = self.ctrl_every as i64;
+            return;
+        }
         if self.anat_phase == 0 {
             let n = self.anat_every;
             let x = self.artic.x;
@@ -625,6 +644,19 @@ impl HumanVoice {
             let br = if k < n_ph { self.airway.branch_of(self.airway.pharynx, k as isize) } else { self.airway.branch_of(self.airway.oral, (k - n_ph) as isize) };
             self.flow_sm[k] += a * (self.airway.net.u[br] - self.flow_sm[k]);
             crate::airway::network::tiny(&mut self.flow_sm[k]);
+        }
+        // idle once the breath has died away and the airway is silent: zero it and stop computing
+        let quiet_inputs = self.gate_target == 0.0 && self.score.size() == 0;
+        if quiet_inputs && self.gate.abs() < 1e-5 && self.airway.net.quiet() {
+            self.idle = true;
+            self.gate = 0.0;
+            self.p_lung = 0.0;
+            self.p_lung_now = 0.0;
+            self.p_lung_step = 0.0;
+            self.lung_flow = 0.0;
+            self.airway.net.silence();
+        } else {
+            self.idle = false;
         }
     }
 
