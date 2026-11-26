@@ -1142,12 +1142,18 @@ impl HumanVocalTract {
             let press = 1.0 - smoothstep(-0.06 * k, 0.0, js_min(tip_c.0, body_c.0));
             let half = 0.1 * k * (1.0 + press);
             let roof_len = cum[cum.len() - 1];
+            let mut hint = None;
             for g in grid.iter_mut() {
                 if g.region == 0 {
                     continue;
                 }
-                // only rays ending on the oral roof, fading out (not switching off) as they leave it
-                let pr = project_on_ix(roof, &sc.roof_box, cum, g.outer.x, g.outer.y);
+                // only rays ending on the oral roof, fading out (not switching off) as they leave it;
+                // a ray ending farther than 0.25 k from it has on_roof 0 (MPC port: proved from the
+                // boxes before projecting, and the last ray's segment seeds the projection)
+                let Some(pr) = project_on_hint(roof, &sc.roof_box, cum, g.outer.x, g.outer.y, hint, 0.25 * k) else {
+                    continue;
+                };
+                hint = Some(pr.seg);
                 let on_roof = 1.0 - smoothstep(0.15 * k, 0.25 * k, pr.dist);
                 if on_roof <= 0.0 {
                     continue;
@@ -1462,12 +1468,42 @@ fn project_on(pl: &Polyline, cum: &[f64], px: f64, py: f64) -> Projection {
     Projection { s: bs, dist: best, signed: sign * best, x: bx, y: by, seg: bseg }
 }
 
+/// The squared distance from a point to segment i of a polyline, as the scans compute it
+/// (infinite for a degenerate or missing segment).
+#[inline]
+fn seg_d2(pl: &Polyline, i: usize, px: f64, py: f64) -> f64 {
+    if i + 1 >= pl.xs.len() {
+        return f64::INFINITY;
+    }
+    let (ax, ay) = (pl.xs[i], pl.ys[i]);
+    let (ex, ey) = (pl.xs[i + 1] - ax, pl.ys[i + 1] - ay);
+    let l2 = ex * ex + ey * ey;
+    if l2 < 1e-12 {
+        return f64::INFINITY;
+    }
+    let t = clamp(((px - ax) * ex + (py - ay) * ey) / l2, 0.0, 1.0);
+    let (qx, qy) = (ax + ex * t, ay + ey * t);
+    (px - qx) * (px - qx) + (py - qy) * (py - qy)
+}
+
+/// Most boxes a query keeps its box distances for (more are recomputed).
+const MAX_BOXES: usize = 72;
+
 /// [`project_on`] with a box index (MPC port): a run of segments is skipped when even its bounding
 /// box is farther than the best distance so far (with a margin for rounding), so the nearest
 /// segment, and every value computed from it, is the scan's. The bound starts at the smallest
 /// distance in the nearest box (a distance some segment has, so never below the true minimum):
 /// the scan itself still runs in order, so a tie goes to the first segment as before.
+#[cfg_attr(not(test), allow(dead_code))]
 fn project_on_ix(pl: &Polyline, boxes: &[[f64; 4]], cum: &[f64], px: f64, py: f64) -> Projection {
+    project_on_hint(pl, boxes, cum, px, py, None, f64::INFINITY).expect("no radius")
+}
+
+/// [`project_on_ix`] seeded with segment `hint` when given (the nearest segment of a nearby
+/// query: its distance bounds the minimum as well as the nearest box's does, without scanning
+/// that box), and None when every point of the polyline is farther than `rmax` (proved from the
+/// boxes with a margin, so a projection within `rmax` is never missed).
+fn project_on_hint(pl: &Polyline, boxes: &[[f64; 4]], cum: &[f64], px: f64, py: f64, hint: Option<usize>, rmax: f64) -> Option<Projection> {
     let mut best = f64::INFINITY;
     let (mut bs, mut bx, mut by, mut sign, mut bseg) = (0.0, 0.0, 0.0, 1.0, 0usize);
     let nseg = pl.xs.len().saturating_sub(1);
@@ -1476,32 +1512,31 @@ fn project_on_ix(pl: &Polyline, boxes: &[[f64; 4]], cum: &[f64], px: f64, py: f6
         let gy = if py < b[1] { b[1] - py } else if py > b[3] { py - b[3] } else { 0.0 };
         gx * gx + gy * gy
     };
+    let keep = boxes.len() <= MAX_BOXES;
+    let mut bd = [core::mem::MaybeUninit::<f64>::uninit(); MAX_BOXES];
     let (mut near, mut near_d) = (0usize, f64::INFINITY);
     for (c, b) in boxes.iter().enumerate() {
         let d = box_d2(b);
+        if keep {
+            bd[c].write(d);
+        }
         if d < near_d {
             near_d = d;
             near = c;
         }
     }
-    let mut seed = f64::INFINITY;
-    for i in near * BOX_SEGS..(near * BOX_SEGS + BOX_SEGS).min(nseg) {
-        let (ax, ay) = (pl.xs[i], pl.ys[i]);
-        let (ex, ey) = (pl.xs[i + 1] - ax, pl.ys[i + 1] - ay);
-        let l2 = ex * ex + ey * ey;
-        if l2 < 1e-12 {
-            continue;
-        }
-        let t = clamp(((px - ax) * ex + (py - ay) * ey) / l2, 0.0, 1.0);
-        let (qx, qy) = (ax + ex * t, ay + ey * t);
-        let d2 = (px - qx) * (px - qx) + (py - qy) * (py - qy);
-        if d2 < seed {
-            seed = d2;
-        }
+    if near_d > rmax * rmax * (1.0 + 1e-9) + 1e-18 {
+        return None;
     }
+    let seed = match hint {
+        Some(h) => seg_d2(pl, h, px, py),
+        None => (near * BOX_SEGS..(near * BOX_SEGS + BOX_SEGS).min(nseg)).map(|i| seg_d2(pl, i, px, py)).fold(f64::INFINITY, |m, d| if d < m { d } else { m }),
+    };
     for (c, b) in boxes.iter().enumerate() {
         let bound = if best < seed { best } else { seed };
-        if box_d2(b) > bound * (1.0 + 1e-9) + 1e-18 {
+        // SAFETY: written above for every c when `keep`
+        let d = if keep { unsafe { bd[c].assume_init() } } else { box_d2(b) };
+        if d > bound * (1.0 + 1e-9) + 1e-18 {
             continue;
         }
         let i0 = c * BOX_SEGS;
@@ -1534,7 +1569,7 @@ fn project_on_ix(pl: &Polyline, boxes: &[[f64; 4]], cum: &[f64], px: f64, py: f6
         }
     }
     let best = best.sqrt();
-    Projection { s: bs, dist: best, signed: sign * best, x: bx, y: by, seg: bseg }
+    Some(Projection { s: bs, dist: best, signed: sign * best, x: bx, y: by, seg: bseg })
 }
 
 /// The point at arc length s along a polyline.
@@ -1624,9 +1659,14 @@ fn signed_gap_ix(pl: &Polyline, boxes: &[[f64; 4]], px: f64, py: f64) -> f64 {
         let gy = if py < b[1] { b[1] - py } else if py > b[3] { py - b[3] } else { 0.0 };
         gx * gx + gy * gy
     };
+    let keep = boxes.len() <= MAX_BOXES;
+    let mut bd = [core::mem::MaybeUninit::<f64>::uninit(); MAX_BOXES];
     let (mut near, mut near_d) = (0usize, f64::INFINITY);
     for (c, b) in boxes.iter().enumerate() {
         let d = box_d2(b);
+        if keep {
+            bd[c].write(d);
+        }
         if d < near_d {
             near_d = d;
             near = c;
@@ -1642,7 +1682,9 @@ fn signed_gap_ix(pl: &Polyline, boxes: &[[f64; 4]], px: f64, py: f64) -> f64 {
         let b = &boxes[k];
         let i0 = k * BOX_SEGS;
         let i1 = (i0 + BOX_SEGS).min(nseg);
-        let dist = box_d2(b) <= best * (1.0 + 1e-9) + 1e-18;
+        // SAFETY: written above for every box when `keep`
+        let d = if keep { unsafe { bd[k].assume_init() } } else { box_d2(b) };
+        let dist = d <= best * (1.0 + 1e-9) + 1e-18;
         let cross = !(b[1] > py || b[3] <= py || b[2] < x_left);
         if dist && cross {
             gap_run(xs, ys, i0, i1, px, py, true, true, &mut best, &mut inside);
@@ -1660,8 +1702,11 @@ fn signed_gap_ix(pl: &Polyline, boxes: &[[f64; 4]], px: f64, py: f64) -> f64 {
 fn closest_approach(pl: &Polyline, boxes: &[[f64; 4]], cum: &[f64], pts: &[Vec2]) -> (f64, Vec2) {
     let mut d = f64::INFINITY;
     let mut seg = 0usize;
+    let mut hint = None;
     for p in pts {
-        let pr = project_on_ix(pl, boxes, cum, p.x, p.y);
+        // the previous point's segment seeds the next point's projection (MPC port)
+        let pr = project_on_hint(pl, boxes, cum, p.x, p.y, hint, f64::INFINITY).expect("no radius");
+        hint = Some(pr.seg);
         if pr.signed < d {
             d = pr.signed;
             seg = pr.seg;
@@ -1759,6 +1804,28 @@ mod box_index_tests {
             for (x, y) in points(&mut r, &pl) {
                 let (a, b) = (project_on_ix(&pl, &boxes, &cum, x, y), project_on(&pl, &cum, x, y));
                 assert_eq!((a.s.to_bits(), a.dist.to_bits(), a.signed.to_bits(), a.x.to_bits(), a.y.to_bits(), a.seg), (b.s.to_bits(), b.dist.to_bits(), b.signed.to_bits(), b.x.to_bits(), b.y.to_bits(), b.seg), "n {n} at ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn project_on_hint_matches_the_scan() {
+        let mut r = Lcg(17);
+        for n in [5, 9, 40, 130, 250] {
+            let pl = outline(&mut r, n);
+            let cum = cum_of(&pl);
+            let mut boxes = Vec::new();
+            build_boxes(&pl, &mut boxes);
+            for (x, y) in points(&mut r, &pl) {
+                let b = project_on(&pl, &cum, x, y);
+                for hint in [Some(0), Some(n / 2), Some(n - 1), Some(n + 5), None] {
+                    for rmax in [f64::INFINITY, 0.05, 0.3, 1.0] {
+                        match project_on_hint(&pl, &boxes, &cum, x, y, hint, rmax) {
+                            Some(a) => assert_eq!((a.s.to_bits(), a.dist.to_bits(), a.signed.to_bits(), a.x.to_bits(), a.y.to_bits(), a.seg), (b.s.to_bits(), b.dist.to_bits(), b.signed.to_bits(), b.x.to_bits(), b.y.to_bits(), b.seg), "n {n} at ({x}, {y}) hint {hint:?}"),
+                            None => assert!(b.dist > rmax, "n {n} at ({x}, {y}): None at rmax {rmax} but the distance is {}", b.dist),
+                        }
+                    }
+                }
             }
         }
     }
