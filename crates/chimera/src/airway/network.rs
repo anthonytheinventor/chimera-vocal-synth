@@ -215,6 +215,9 @@ pub struct NoiseSource {
     pub level: f64,
 }
 
+#[path = "fast.rs"]
+mod fast;
+
 /// [`AirwayNetwork::approx`] bits (MPC port).
 pub const APPROX_WALLS: u32 = 1;
 pub const APPROX_KINETIC: u32 = 2;
@@ -369,6 +372,8 @@ pub struct AirwayNetwork {
     pub noise_scale: f64,
     /// last output sample (radiated pressure derivative)
     pub out: f64,
+    /// MPC port: the per-sample step in single precision (see `set_fast`)
+    fast: Option<Box<fast::Fast>>,
 }
 
 impl AirwayNetwork {
@@ -477,6 +482,7 @@ impl AirwayNetwork {
             viscous_omega: 2.0 * PI * 700.0,
             noise_scale: 1.0,
             out: 0.0,
+            fast: None,
         }
     }
 
@@ -914,6 +920,9 @@ impl AirwayNetwork {
 
     /// Advance one internal sample. Returns radiated pressure (arbitrary units ∝ dU_rad/dt).
     pub fn step(&mut self) -> f64 {
+        if self.fast.is_some() {
+            return self.fast_sample();
+        }
         let n = self.n_nodes;
         let nb = self.n_branches;
         let t = self.t;
@@ -932,7 +941,8 @@ impl AirwayNetwork {
         let closed = self.closed_area;
         let half_rho = 0.5 * RHO;
         let symmetric = self.symmetric_kinetic;
-        if self.geo_phase == 0 {
+        let geo_now = self.geo_phase == 0;
+        if geo_now {
             // the geometry, `geo_every` samples at a time (x * 1.0 and x * (1/1) are exact, so
             // geo_every = 1 computes what the per-sample code did)
             let gf = self.geo_every as f64;

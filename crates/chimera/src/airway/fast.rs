@@ -1,0 +1,978 @@
+//! The airway's step in single precision, four nodes at a time (MPC port).
+//!
+//! The 32-bit MPCs run plugins on a Cortex-A17, whose NEON unit does four single-precision
+//! operations at once and no double-precision ones. This step keeps the airway's state (the
+//! geometry's areas and volumes, pressures, the flows through each tube's own sections, walls,
+//! the moving-wall source) in `f32` arrays indexed by node, and runs the bulk of the step, the
+//! geometry update included, as straight vector loops:
+//!
+//! - every series branch inside a tube joins node k to node k + 1, so it is stored at node k as
+//!   a "link": its coefficients and its flow read nodes k and k + 1 from two contiguous loads;
+//! - the flow sum of node k is then u[k - 1] − u[k] from the links, plus whatever the few other
+//!   branches (ports, the series joints between tubes) add in a scalar pass;
+//! - walls and ordinary nodes are per node; the special nodes (sealed, junctions under the
+//!   compliance floor, radiating ends) and the nearly closed nodes whose displaced volume goes to
+//!   their neighbours get scalar passes with the step's own formulas.
+//!
+//! The kinetic loss of the links is always linearized about the last flow ([`APPROX_KINETIC`])
+//! and the walls multiply by their reciprocal denominators ([`APPROX_WALLS`]). The ports and
+//! joints follow `approx`. The volume redistribution of nearly closed nodes sees every node's new
+//! area, where the f64 step saw the new areas of the nodes before it only.
+//!
+//! The f64 arrays stay the network's public state between control steps: the voice calls
+//! [`AirwayNetwork::fast_export`] before its control-rate work (which sets ramps, reads flows,
+//! flushes decayed state, tests for silence) and [`AirwayNetwork::fast_import`] after it. Within a
+//! control step the ports' flows and the pressures at their ends are kept current in the f64
+//! arrays every sample, since the voice reads them (the glottis, the lungs). `ext_flow` is not
+//! supported, and `enable_junction_floor` is read when the fast step is turned on.
+//!
+//! With the `neon` feature on 32-bit ARM (nightly Rust) the loops use NEON intrinsics; elsewhere
+//! the same arithmetic runs as scalar `f32` loops (the reference for the tests). The two differ
+//! by rounding: NEON's divide and square root are estimates refined by two Newton steps, and NEON
+//! flushes denormals to zero.
+
+use super::*;
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct Fast {
+    /// node slots, a multiple of 4 covering every node; the arrays hold np + 4 (lub np + 5)
+    np: usize,
+    /// per node slot: the branch of the link k → k + 1, or usize::MAX
+    link_branch: Vec<usize>,
+    /// per branch: its link's node slot, or -1 when it runs in the scalar pass
+    link_of: Vec<i32>,
+    /// ports and series joints between tubes, in branch order
+    scalar_br: Vec<usize>,
+    /// series joints between tubes (their geometry in the scalar pass)
+    joints: Vec<usize>,
+    fixed: Vec<usize>,
+    junctions: Vec<usize>,
+    /// (junction node, branch) for every series branch ending at a junction
+    junction_series: Vec<(usize, usize)>,
+    /// port ends: their pressures go back to the f64 array every sample
+    watch: Vec<usize>,
+    /// nodes for the scalar node pass, rebuilt per geometry update
+    special: Vec<usize>,
+    /// per radiator, per geometry update: T/2L and 1/2R
+    rad_h: Vec<f64>,
+    rad_g: Vec<f64>,
+    // geometry state and ramps (from the f64 arrays at each import)
+    ar: Vec<f32>,
+    am: Vec<f32>,
+    dxa: Vec<f32>,
+    vol: Vec<f32>,
+    ast: Vec<f32>,
+    amst: Vec<f32>,
+    dxst: Vec<f32>,
+    // per geometry update
+    ia: Vec<f32>,
+    iam: Vec<f32>,
+    hl: Vec<f32>,
+    hr: Vec<f32>,
+    raw: Vec<f32>,
+    gc: Vec<f32>,
+    gtc: Vec<f32>,
+    /// per link slot: its effective area (Reynolds numbers) and last inertance (energy-safe)
+    lae: Vec<f32>,
+    llp: Vec<f32>,
+    /// per junction node: Σ 1/L of its open series branches
+    glsum: Vec<f64>,
+    // state (lub[k + 1] is the link k → k + 1, lub[0] stays 0)
+    p: Vec<f32>,
+    lub: Vec<f32>,
+    lmom: Vec<f32>,
+    lpsrc: Vec<f32>,
+    wv: Vec<f32>,
+    wy: Vec<f32>,
+    vs1: Vec<f32>,
+    vs2: Vec<f32>,
+    fs: Vec<f32>,
+    // link coefficients (closed and empty slots: open 0, bq 1, the rest 0)
+    lopen: Vec<f32>,
+    lbl: Vec<f32>,
+    lbq: Vec<f32>,
+    lkf: Vec<f32>,
+    lkb: Vec<f32>,
+    // node coefficients
+    tcs: Vec<f32>,
+    ws: Vec<f32>,
+    spill: Vec<f32>,
+    // constants per node (0 where they do not apply): link slot, ordinary node, wall
+    islink: Vec<f32>,
+    plain: Vec<f32>,
+    wmask: Vec<f32>,
+    perim: Vec<f32>,
+    viscf: Vec<f32>,
+    wn: Vec<f32>,
+    wk: Vec<f32>,
+    winv: Vec<f32>,
+    wrad: Vec<f32>,
+}
+
+/// Constants of one geometry update.
+#[derive(Clone, Copy)]
+struct GeoK {
+    gf: f32,
+    inv_tg: f32,
+    min_a: f32,
+    sq_min: f32,
+    cl: f32,
+    hrho: f32,
+    hvisc: f32,
+    inv_t: f32,
+    t: f32,
+    inv_rc2: f32,
+    symmetric: bool,
+    energy_safe: bool,
+}
+
+impl AirwayNetwork {
+    /// Run the step in single precision, vectorized on NEON (MPC port; see the `fast` module).
+    /// Call after `finalize`. Turning it off copies the state back.
+    pub fn set_fast(&mut self, on: bool) {
+        if !on {
+            self.fast_export();
+            self.fast = None;
+            // the f64 geometry recomputes everything the fast step kept to itself
+            self.geo_phase = 0;
+            return;
+        }
+        assert!(self.finalized, "set_fast before finalize");
+        if self.fast.is_some() {
+            return;
+        }
+        let n = self.n_nodes;
+        let nb = self.n_branches;
+        let np = n.div_ceil(4) * 4;
+        let len = np + 4;
+        let mut f = Fast { np, ..Default::default() };
+        f.link_branch = vec![usize::MAX; len];
+        f.link_of = vec![-1; nb];
+        for j in 0..nb {
+            let (a, b) = (self.b_a[j], self.b_b[j]);
+            if self.b_kind[j] == KIND_SERIES && b == a + 1 && self.node_tube[a] == self.node_tube[b] && f.link_branch[a] == usize::MAX {
+                f.link_branch[a] = j;
+                f.link_of[j] = a as i32;
+            } else {
+                f.scalar_br.push(j);
+                if self.b_kind[j] == KIND_SERIES {
+                    f.joints.push(j);
+                }
+            }
+            if self.b_kind[j] == KIND_SERIES {
+                for k in [a, b] {
+                    if self.is_junction[k] {
+                        f.junction_series.push((k, j));
+                    }
+                }
+            }
+        }
+        for k in 0..n {
+            if self.fixed[k] {
+                f.fixed.push(k);
+            }
+            if self.is_junction[k] {
+                f.junctions.push(k);
+            }
+        }
+        for &j in &f.scalar_br {
+            if self.b_kind[j] == KIND_PORT {
+                for k in [self.b_a[j], self.b_b[j]] {
+                    if !f.watch.contains(&k) {
+                        f.watch.push(k);
+                    }
+                }
+            }
+        }
+        let z = || vec![0.0f32; len];
+        for v in [
+            &mut f.ar, &mut f.am, &mut f.vol, &mut f.ast, &mut f.amst, &mut f.dxst, &mut f.ia, &mut f.iam, &mut f.hl, &mut f.hr, &mut f.raw, &mut f.gc, &mut f.gtc, &mut f.lae, &mut f.llp, &mut f.p, &mut f.lmom, &mut f.lpsrc, &mut f.wv, &mut f.wy, &mut f.vs1, &mut f.vs2, &mut f.fs, &mut f.lopen, &mut f.lbl, &mut f.lkf, &mut f.lkb, &mut f.tcs, &mut f.ws, &mut f.spill, &mut f.islink, &mut f.plain, &mut f.wmask, &mut f.perim, &mut f.viscf, &mut f.wn, &mut f.wk, &mut f.winv, &mut f.wrad,
+        ] {
+            *v = z();
+        }
+        // slots past the last node: a section length of 1 keeps their volume, and so their
+        // compliance's reciprocal, finite
+        f.dxa = vec![1.0; len];
+        f.lbq = vec![1.0; len];
+        f.lub = vec![0.0; len + 1];
+        f.glsum = vec![0.0; n];
+        f.special = Vec::with_capacity(n);
+        let nr = self.rad_nodes.len();
+        f.rad_h = vec![0.0; nr];
+        f.rad_g = vec![0.0; nr];
+        for k in 0..n {
+            f.islink[k] = if f.link_branch[k] != usize::MAX { 1.0 } else { 0.0 };
+            let plain = !self.fixed[k] && self.rad_of[k] < 0 && !(self.is_junction[k] && self.enable_junction_floor);
+            f.plain[k] = if plain { 1.0 } else { 0.0 };
+            f.perim[k] = self.wall_perim[k] as f32;
+            f.viscf[k] = self.visc_f[k] as f32;
+            if self.has_wall[k] {
+                f.wmask[k] = 1.0;
+                f.wn[k] = self.wall_num[k] as f32;
+                f.wk[k] = self.wall_k[k] as f32;
+                f.winv[k] = self.wall_inv_den[k] as f32;
+                f.wrad[k] = self.wall_rad[k] as f32;
+            }
+        }
+        for j in 0..nb {
+            if f.link_of[j] >= 0 {
+                f.llp[f.link_of[j] as usize] = self.l_prev[j] as f32;
+            }
+        }
+        self.fast = Some(Box::new(f));
+        self.fast_import();
+        self.geo_phase = 0;
+    }
+
+    pub fn is_fast(&self) -> bool {
+        self.fast.is_some()
+    }
+
+    /// Copy the single-precision state into the public f64 arrays (no-op unless fast).
+    pub fn fast_export(&mut self) {
+        let Some(f) = self.fast.take() else { return };
+        for k in 0..self.n_nodes {
+            if !self.fixed[k] {
+                self.p[k] = f.p[k] as f64;
+            }
+            self.area[k] = f.ar[k] as f64;
+            self.amin[k] = f.am[k] as f64;
+            self.dx[k] = f.dxa[k] as f64;
+            self.vol[k] = f.vol[k] as f64;
+            self.wall_v[k] = f.wv[k] as f64;
+            self.wall_y[k] = f.wy[k] as f64;
+            self.wall_u[k] = (f.ws[k] * f.wv[k]) as f64;
+            self.vol_src1[k] = f.vs1[k] as f64;
+            self.vol_src2[k] = f.vs2[k] as f64;
+        }
+        for j in 0..self.n_branches {
+            let a = f.link_of[j];
+            if a >= 0 {
+                let a = a as usize;
+                self.u[j] = f.lub[a + 1] as f64;
+                self.mom[j] = f.lmom[a] as f64;
+                self.l_prev[j] = f.llp[a] as f64;
+                self.branch_area[j] = f.lae[a] as f64;
+            }
+        }
+        self.fast = Some(f);
+    }
+
+    /// Load the single-precision state from the public f64 arrays (no-op unless fast).
+    pub fn fast_import(&mut self) {
+        let Some(mut f) = self.fast.take() else { return };
+        for k in 0..self.n_nodes {
+            f.p[k] = self.p[k] as f32;
+            f.ar[k] = self.area[k] as f32;
+            f.am[k] = self.amin[k] as f32;
+            f.dxa[k] = self.dx[k] as f32;
+            f.vol[k] = self.vol[k] as f32;
+            f.ast[k] = self.area_step[k] as f32;
+            f.amst[k] = self.amin_step[k] as f32;
+            f.dxst[k] = self.dx_step[k] as f32;
+            f.wv[k] = self.wall_v[k] as f32;
+            f.wy[k] = self.wall_y[k] as f32;
+            f.vs1[k] = self.vol_src1[k] as f32;
+            f.vs2[k] = self.vol_src2[k] as f32;
+        }
+        for j in 0..self.n_branches {
+            let a = f.link_of[j];
+            if a >= 0 {
+                let a = a as usize;
+                f.lub[a + 1] = self.u[j] as f32;
+                f.lmom[a] = self.mom[j] as f32;
+                f.llp[a] = self.l_prev[j] as f32;
+            }
+        }
+        self.fast = Some(f);
+    }
+
+    /// The geometry update: ramps, the half-section terms, the moving-wall source, the links'
+    /// and joints' coefficients, the nodes' compliance and wall surface.
+    fn fast_geometry(&mut self, f: &mut Fast) {
+        let n = self.n_nodes;
+        let gf = self.geo_every as f64;
+        let k = GeoK {
+            gf: gf as f32,
+            inv_tg: (self.inv_t / gf) as f32,
+            min_a: self.min_node_area as f32,
+            sq_min: sqrt(self.min_node_area) as f32,
+            cl: self.closed_area as f32,
+            hrho: (0.5 * RHO) as f32,
+            hvisc: (0.5 * sqrt((RHO * MU * self.viscous_omega) / 2.0) * self.viscous_scale) as f32,
+            inv_t: self.inv_t as f32,
+            t: self.t as f32,
+            inv_rc2: (1.0 / RHO_C2) as f32,
+            symmetric: self.symmetric_kinetic,
+            energy_safe: self.energy_safe,
+        };
+        f.geo_nodes(&k);
+        f.geo_links(&k);
+        // the moving-wall source of nearly closed nodes goes partly to their open neighbours
+        if self.enable_volume_source {
+            f.spill[..n].copy_from_slice(&f.raw[..n]);
+            let sq = self.squeeze_area as f32;
+            for i in 0..n {
+                let raw = f.raw[i];
+                let ae = f.am[i];
+                if raw == 0.0 || ae >= sq {
+                    continue;
+                }
+                let tt = ae / sq;
+                let keep = tt * tt * (3.0 - 2.0 * tt);
+                let sp = raw * (1.0 - keep);
+                f.spill[i] -= sp;
+                let (s0, s1) = (self.nbr_start[i], self.nbr_start[i + 1]);
+                let open = |m: usize| f.ar[m].min(f.am[m]) >= sq || self.amin_target[m] as f32 >= sq;
+                let n_open = (s0..s1).filter(|&e| open(self.nbr_list[e])).count();
+                if n_open > 0 {
+                    let share = sp / n_open as f32;
+                    for e in s0..s1 {
+                        let m = self.nbr_list[e];
+                        if f.ar[m].min(f.am[m]) >= sq || self.amin_target[m] as f32 >= sq {
+                            f.spill[m] += share;
+                        }
+                    }
+                }
+            }
+        }
+        // series joints between tubes: the f64 step's formulas on the new geometry
+        let half_rho = 0.5 * RHO;
+        let visc = sqrt((RHO * MU * self.viscous_omega) / 2.0) * self.viscous_scale;
+        for &j in &f.joints {
+            let (a, b) = (self.b_a[j], self.b_b[j]);
+            let (aa, ab, ma, mb) = (f.ar[a] as f64, f.ar[b] as f64, f.am[a] as f64, f.am[b] as f64);
+            let a_eff = if ma < mb { ma } else { mb };
+            self.branch_area[j] = a_eff;
+            if (if aa < ab { aa } else { ab }) < self.closed_area || a_eff < self.closed_area {
+                self.g_open[j] = false;
+                continue;
+            }
+            self.g_open[j] = true;
+            let (ia, ib, ima, imb) = (f.ia[a] as f64, f.ia[b] as f64, f.iam[a] as f64, f.iam[b] as f64);
+            self.g_l[j] = half_rho * (f.hl[a] as f64 + f.hl[b] as f64);
+            self.g_r[j] = 0.5 * visc * (f.hr[a] as f64 + f.hr[b] as f64);
+            let (ef, eb) = (ima - ib, imb - ia);
+            let mut kf = if ef > 0.0 { half_rho * ef * ef } else { 0.0 };
+            let mut kb = if eb > 0.0 { half_rho * eb * eb } else { 0.0 };
+            if eb > 0.0 {
+                kf += 0.1 * half_rho * eb * eb;
+            }
+            if ef > 0.0 {
+                kb += 0.1 * half_rho * ef * ef;
+            }
+            if self.symmetric_kinetic {
+                let km = if kf > kb { kf } else { kb };
+                kf = km;
+                kb = km;
+            }
+            self.g_kf[j] = kf;
+            self.g_kb[j] = kb;
+        }
+        // junctions: Σ 1/L of the open series branches (the ports add theirs every sample)
+        for v in f.glsum.iter_mut() {
+            *v = 0.0;
+        }
+        for &(node, j) in &f.junction_series {
+            let li = f.link_of[j];
+            let l = if li >= 0 {
+                let s = li as usize;
+                if f.lopen[s] == 0.0 {
+                    continue;
+                }
+                f.lbl[s] as f64
+            } else {
+                if !self.g_open[j] {
+                    continue;
+                }
+                self.g_l[j]
+            };
+            f.glsum[node] += 1.0 / l;
+        }
+        // the scalar node pass: sealed cells, junction floors, radiating ends
+        let cl = self.closed_area as f32;
+        f.special.clear();
+        for i in 0..n {
+            if self.fixed[i] {
+                continue;
+            }
+            if f.plain[i] == 0.0 || f.ar[i] < cl || f.am[i] < cl {
+                f.special.push(i);
+            }
+        }
+        let t = self.t;
+        for r in 0..self.rad_nodes.len() {
+            let i = self.rad_nodes[r];
+            let a = js_max(f.ar[i] as f64, 1e-4);
+            let lr = (8.0 * RHO) / (3.0 * PI * sqrt(PI * a));
+            let rr = (128.0 * RHO * C_SOUND) / (9.0 * PI * PI * a);
+            f.rad_h[r] = t / (2.0 * lr);
+            f.rad_g[r] = 0.5 / rr;
+            if !(f.ar[i] < cl || f.am[i] < cl) {
+                // energy-safe radiation inertance: constant until the next update, so the f64
+                // step's per-sample test can only pass on this first sample
+                let lp = self.rad_l_prev[r];
+                if lp > 0.0 && lr > lp {
+                    self.rad_ul[r] *= lp / lr;
+                }
+                self.rad_l_prev[r] = lr;
+            }
+        }
+    }
+
+    /// One sample of the single-precision step.
+    pub(super) fn fast_sample(&mut self) -> f64 {
+        let mut f = self.fast.take().expect("fast step");
+        if self.geo_phase == 0 {
+            self.fast_geometry(&mut f);
+        }
+        self.geo_phase += 1;
+        if self.geo_phase >= self.geo_every {
+            self.geo_phase = 0;
+        }
+        debug_assert!(self.ext_flow.iter().all(|&x| x == 0.0), "the fast step ignores ext_flow");
+        for &k in &f.fixed {
+            f.p[k] = self.p[k] as f32;
+        }
+        // 1) moving-wall source → flow sums
+        if self.enable_volume_source {
+            f.vol_source(self.vol_lp_coef as f32);
+        } else {
+            f.fs.fill(0.0);
+        }
+        for &k in &f.junctions {
+            self.inv_lsum[k] = f.glsum[k];
+        }
+        // 2) noise → series pressure sources
+        f.lpsrc.fill(0.0);
+        for &j in &f.scalar_br {
+            self.psrc[j] = 0.0;
+        }
+        if !self.noise.is_empty() {
+            self.fast_noise(&mut f);
+        }
+        // 3) branches: the links four at a time, then the ports and joints
+        f.links(self.inv_t as f32);
+        f.link_flows();
+        self.fast_scalar_branches(&mut f);
+        // 4) walls, 5) nodes
+        let wall_rad_sum = f.walls(self.t as f32) as f64;
+        f.nodes();
+        let rad_total = self.fast_special_nodes(&mut f, wall_rad_sum);
+        for &k in &f.watch {
+            self.p[k] = f.p[k] as f64;
+        }
+        self.fast = Some(f);
+        let out = (rad_total - self.rad_prev_total) * self.inv_t;
+        self.rad_prev_total = rad_total;
+        self.out = out;
+        out
+    }
+
+    /// [`AirwayNetwork::compute_noise`] on the fast state.
+    fn fast_noise(&mut self, f: &mut Fast) {
+        let scale = self.noise_scale * sqrt(96000.0 / self.fs);
+        let sat = 12000.0 * 12000.0 - RE_CRIT * RE_CRIT;
+        for i in 0..self.noise.len() {
+            let s = &mut self.noise[i];
+            let li = f.link_of[s.src];
+            let (a, u) = if li >= 0 { (f.lae[li as usize] as f64, f.lub[li as usize + 1] as f64) } else { (self.branch_area[s.src], self.u[s.src]) };
+            let mut amp = 0.0;
+            if a > self.closed_area {
+                let re = (u.abs() * 2.0) / (NU * sqrt(PI * a));
+                if re > RE_CRIT {
+                    let x = re * re - RE_CRIT * RE_CRIT;
+                    amp = (s.gain * scale * x) / (1.0 + x / sat);
+                }
+            }
+            let w = self.rng.bipolar() * 1.732;
+            s.hp += (1.0 - s.hp_coef) * (w - s.hp);
+            let hp_out = w - s.hp;
+            s.lp1 += s.lp_coef * (hp_out - s.lp1);
+            s.lp2 += s.lp_coef * (s.lp1 - s.lp2);
+            s.level = amp;
+            if amp == 0.0 {
+                continue;
+            }
+            let v = amp * s.lp2;
+            let (j, v) = if u >= 0.0 { (s.fwd, v) } else { (s.bwd, -v) };
+            let lj = f.link_of[j];
+            if lj >= 0 {
+                f.lpsrc[lj as usize] += v as f32;
+            } else {
+                self.psrc[j] += v;
+            }
+        }
+    }
+
+    /// The branches outside the links (ports, series joints between tubes): the f64 step's
+    /// formulas on the f32 pressures, flow sums and geometry.
+    fn fast_scalar_branches(&mut self, f: &mut Fast) {
+        let inv_t = self.inv_t;
+        let closed = self.closed_area;
+        let half_rho = 0.5 * RHO;
+        let visc = sqrt((RHO * MU * self.viscous_omega) / 2.0) * self.viscous_scale;
+        let symmetric = self.symmetric_kinetic;
+        let energy_safe = self.energy_safe;
+        let lin_kin = self.approx & APPROX_KINETIC != 0;
+        for &j in &f.scalar_br {
+            let a = self.b_a[j];
+            let b = self.b_b[j];
+            let l: f64;
+            let r: f64;
+            let mut kf: f64;
+            let mut kb: f64;
+            let series = self.b_kind[j] == KIND_SERIES;
+            if series {
+                if !self.g_open[j] {
+                    self.u[j] = 0.0;
+                    self.mom[j] = 0.0;
+                    continue;
+                }
+                l = self.g_l[j];
+                r = self.g_r[j];
+                kf = self.g_kf[j];
+                kb = self.g_kb[j];
+            } else {
+                self.port_area[j] += self.port_area_step[j];
+                let mut ap = self.port_area[j];
+                if ap < 0.0 {
+                    self.port_area[j] = 0.0;
+                    ap = 0.0;
+                }
+                self.branch_area[j] = ap;
+                if ap < closed {
+                    self.u[j] = 0.0;
+                    self.mom[j] = 0.0;
+                    continue;
+                }
+                let ip = 1.0 / ap;
+                let len = self.port_len[j];
+                let mut ll = RHO * len * ip;
+                if self.port_half[j] {
+                    ll += half_rho * (f.hl[a] as f64 + f.hl[b] as f64);
+                }
+                l = ll;
+                let w = self.port_slit[j];
+                let mut rr = if w > 0.0 { (12.0 * MU * len * w * w) * ip * ip * ip } else { visc * 2.0 * sqrt(PI) * len * sqrt(ap) * ip * ip };
+                rr += self.port_extra_r[j];
+                r = rr;
+                let ex_f = ip - f.ia[b] as f64;
+                let ex_b = ip - f.ia[a] as f64;
+                let kin = self.port_kin[j] * half_rho * ip * ip;
+                kf = kin + self.port_kex[j] * half_rho * (if ex_f > 0.0 { ex_f * ex_f } else { 0.0 });
+                kb = kin + self.port_kex[j] * half_rho * (if ex_b > 0.0 { ex_b * ex_b } else { 0.0 });
+                if symmetric {
+                    let km = if kf > kb { kf } else { kb };
+                    kf = km;
+                    kb = km;
+                }
+            }
+            let lp = self.l_prev[j];
+            let m0 = if energy_safe && l < lp { l * self.u[j] } else { self.mom[j] };
+            let c = f.p[a] as f64 - f.p[b] as f64 + self.psrc[j] + m0 * inv_t;
+            let bq = l * inv_t + r;
+            let u = if lin_kin {
+                let up = self.u[j];
+                let k = if c >= 0.0 { kf } else { kb };
+                c / (bq + k * (if up < 0.0 { -up } else { up }))
+            } else if c >= 0.0 {
+                if kf > 0.0 { (2.0 * c) / (bq + sqrt(bq * bq + 4.0 * kf * c)) } else { c / bq }
+            } else if kb > 0.0 {
+                (2.0 * c) / (bq + sqrt(bq * bq - 4.0 * kb * c))
+            } else {
+                c / bq
+            };
+            self.u[j] = u;
+            self.mom[j] = l * u;
+            self.l_prev[j] = l;
+            f.fs[a] -= u as f32;
+            f.fs[b] += u as f32;
+            if !series && (self.is_junction[a] | self.is_junction[b]) {
+                let il = 1.0 / l;
+                self.inv_lsum[a] += il;
+                self.inv_lsum[b] += il;
+            }
+        }
+    }
+
+    /// The nodes the vector pass leaves alone: sealed cells, junctions under the compliance
+    /// floor and radiating ends, with the f64 step's formulas. Returns the radiated flow total.
+    fn fast_special_nodes(&mut self, f: &mut Fast, wall_rad_sum: f64) -> f64 {
+        let t = self.t;
+        let inv_t = self.inv_t;
+        let t2 = t * t;
+        let cl = self.closed_area as f32;
+        let floor = self.enable_junction_floor;
+        let mut rad_total = wall_rad_sum;
+        for &k in &f.special {
+            if f.ar[k] < cl || f.am[k] < cl {
+                let rr = self.rad_of[k];
+                if rr >= 0 {
+                    f.p[k] *= 0.98;
+                } else {
+                    let mut sum = 0.0;
+                    let mut cnt = 0usize;
+                    for e in self.nbr_start[k]..self.nbr_start[k + 1] {
+                        let m = self.nbr_list[e];
+                        if f.ar[m] >= cl && f.am[m] >= cl {
+                            sum += f.p[m] as f64;
+                            cnt += 1;
+                        }
+                    }
+                    if cnt > 0 {
+                        let pk = f.p[k] as f64;
+                        f.p[k] = (pk + 0.02 * (sum / cnt as f64 - pk)) as f32;
+                    }
+                }
+                if rr >= 0 {
+                    let rr = rr as usize;
+                    self.rad_ul[rr] *= 0.995;
+                    self.rad_u[rr] = self.rad_ul[rr];
+                    rad_total += self.rad_ul[rr];
+                }
+                continue;
+            }
+            let mut c = f.gc[k] as f64;
+            let mut tc = f.gtc[k] as f64;
+            if self.is_junction[k] && floor {
+                let c_min = (t2 * self.inv_lsum[k]) / 2.4;
+                if c < c_min {
+                    c = c_min;
+                    tc = t / c;
+                }
+            }
+            let r = self.rad_of[k];
+            if r < 0 {
+                f.p[k] = (f.p[k] as f64 + tc * f.fs[k] as f64) as f32;
+            } else {
+                let r = r as usize;
+                let (h, g) = (f.rad_h[r], f.rad_g[r]);
+                let p_old = f.p[k] as f64;
+                let ul_prev = self.rad_ul[r];
+                let p_new = (p_old * (c * inv_t - 0.5 * h - g) + f.fs[k] as f64 - ul_prev) / (c * inv_t + 0.5 * h + g);
+                f.p[k] = p_new as f32;
+                let ul = ul_prev + h * (p_old + p_new);
+                self.rad_ul[r] = ul;
+                let ur = 0.5 * (ul_prev + ul) + g * (p_new + p_old);
+                self.rad_u[r] = ur;
+                rad_total += ur;
+            }
+        }
+        rad_total
+    }
+}
+
+// ---------------------------------------------------------------- the vector loops
+//
+// Each runs over every node slot (np, a multiple of 4): the slots past the last node, links
+// that do not exist or are closed, and nodes without walls all have zero coefficients (a link's
+// bq is 1 there and an empty slot's section length 1, so the reciprocals stay finite), so their
+// values stay zero.
+
+#[cfg(not(all(target_arch = "arm", feature = "neon")))]
+impl Fast {
+    fn geo_nodes(&mut self, k: &GeoK) {
+        for i in 0..self.np {
+            let a = (self.ar[i] + self.ast[i] * k.gf).max(0.0);
+            self.ar[i] = a;
+            let m = (self.am[i] + self.amst[i] * k.gf).max(0.0).min(a);
+            self.am[i] = m;
+            let d = self.dxa[i] + self.dxst[i] * k.gf;
+            self.dxa[i] = d;
+            let ia = 1.0 / a.max(1e-6);
+            self.ia[i] = ia;
+            self.iam[i] = 1.0 / m.max(1e-6);
+            let sa = a.sqrt();
+            self.hl[i] = d * ia;
+            self.hr[i] = self.perim[i] * d * sa * ia * ia * self.viscf[i];
+            let v = a.max(k.min_a) * d;
+            self.raw[i] = (self.vol[i] - v) * k.inv_tg;
+            self.vol[i] = v;
+            let s = if a > k.min_a { sa } else { k.sq_min };
+            self.ws[i] = self.wmask[i] * self.perim[i] * s * d;
+            let c = v * k.inv_rc2;
+            self.gc[i] = c;
+            let tc = k.t * (1.0 / c);
+            self.gtc[i] = tc;
+            let simple = self.plain[i] != 0.0 && a >= k.cl && m >= k.cl;
+            self.tcs[i] = if simple { tc } else { 0.0 };
+        }
+    }
+
+    fn geo_links(&mut self, k: &GeoK) {
+        for i in 0..self.np {
+            let (aa, ab, ma, mb) = (self.ar[i], self.ar[i + 1], self.am[i], self.am[i + 1]);
+            let ae = ma.min(mb);
+            self.lae[i] = ae;
+            let open = self.islink[i] != 0.0 && aa.min(ab) >= k.cl && ae >= k.cl;
+            if !open {
+                self.lopen[i] = 0.0;
+                self.lbl[i] = 0.0;
+                self.lbq[i] = 1.0;
+                self.lkf[i] = 0.0;
+                self.lkb[i] = 0.0;
+                continue;
+            }
+            let l = k.hrho * (self.hl[i] + self.hl[i + 1]);
+            let r = k.hvisc * (self.hr[i] + self.hr[i + 1]);
+            let ef = (self.iam[i] - self.ia[i + 1]).max(0.0);
+            let eb = (self.iam[i + 1] - self.ia[i]).max(0.0);
+            let (ef2, eb2) = (ef * ef, eb * eb);
+            let mut kf = k.hrho * (ef2 + 0.1 * eb2);
+            let mut kb = k.hrho * (eb2 + 0.1 * ef2);
+            if k.symmetric {
+                let km = kf.max(kb);
+                kf = km;
+                kb = km;
+            }
+            if k.energy_safe && l < self.llp[i] {
+                self.lmom[i] = l * self.lub[i + 1];
+            }
+            self.llp[i] = l;
+            self.lopen[i] = 1.0;
+            self.lbl[i] = l;
+            self.lbq[i] = l * k.inv_t + r;
+            self.lkf[i] = kf;
+            self.lkb[i] = kb;
+        }
+    }
+
+    fn vol_source(&mut self, c: f32) {
+        for i in 0..self.np {
+            self.vs1[i] += c * (self.spill[i] - self.vs1[i]);
+            self.vs2[i] += c * (self.vs1[i] - self.vs2[i]);
+            self.fs[i] = self.vs2[i];
+        }
+    }
+
+    fn links(&mut self, inv_t: f32) {
+        for i in 0..self.np {
+            let c = self.p[i] - self.p[i + 1] + self.lpsrc[i] + self.lmom[i] * inv_t;
+            let kk = if c >= 0.0 { self.lkf[i] } else { self.lkb[i] };
+            let den = self.lbq[i] + kk * self.lub[i + 1].abs();
+            let u = c * (1.0 / den) * self.lopen[i];
+            self.lub[i + 1] = u;
+            self.lmom[i] = self.lbl[i] * u;
+        }
+    }
+
+    fn link_flows(&mut self) {
+        for i in 0..self.np {
+            self.fs[i] += self.lub[i] - self.lub[i + 1];
+        }
+    }
+
+    fn walls(&mut self, t: f32) -> f32 {
+        let mut acc = 0.0f32;
+        for i in 0..self.np {
+            let v = (self.wn[i] * self.wv[i] + self.p[i] - self.wk[i] * self.wy[i]) * self.winv[i];
+            self.wv[i] = v;
+            self.wy[i] += t * v;
+            let uw = self.ws[i] * v;
+            self.fs[i] -= uw;
+            acc += uw * self.wrad[i];
+        }
+        acc
+    }
+
+    fn nodes(&mut self) {
+        for i in 0..self.np {
+            self.p[i] += self.tcs[i] * self.fs[i];
+        }
+    }
+}
+
+#[cfg(all(target_arch = "arm", feature = "neon"))]
+mod neon {
+    use core::arch::arm::*;
+
+    /// 1/d: the estimate and two Newton steps (about full single precision)
+    #[inline(always)]
+    pub unsafe fn recip(d: float32x4_t) -> float32x4_t {
+        unsafe {
+            let r = vrecpeq_f32(d);
+            let r = vmulq_f32(r, vrecpsq_f32(d, r));
+            vmulq_f32(r, vrecpsq_f32(d, r))
+        }
+    }
+
+    /// √a for a ≥ 0: a · 1/√a, the estimate and two Newton steps (0 at 0)
+    #[inline(always)]
+    pub unsafe fn sqrt(a: float32x4_t) -> float32x4_t {
+        unsafe {
+            let x = vmaxq_f32(a, vdupq_n_f32(1e-30));
+            let r = vrsqrteq_f32(x);
+            let r = vmulq_f32(r, vrsqrtsq_f32(vmulq_f32(x, r), r));
+            let r = vmulq_f32(r, vrsqrtsq_f32(vmulq_f32(x, r), r));
+            vmulq_f32(a, r)
+        }
+    }
+}
+
+#[cfg(all(target_arch = "arm", feature = "neon"))]
+impl Fast {
+    // SAFETY (every loop): i + 4 <= np, the node arrays hold np + 4 values and lub np + 5, so
+    // the loads at i + 1 stay inside them.
+    fn geo_nodes(&mut self, k: &GeoK) {
+        use core::arch::arm::*;
+        unsafe {
+            let z = vdupq_n_f32(0.0);
+            let gf = vdupq_n_f32(k.gf);
+            let (tiny, min_a, sq_min, cl) = (vdupq_n_f32(1e-6), vdupq_n_f32(k.min_a), vdupq_n_f32(k.sq_min), vdupq_n_f32(k.cl));
+            let (inv_tg, inv_rc2, t) = (vdupq_n_f32(k.inv_tg), vdupq_n_f32(k.inv_rc2), vdupq_n_f32(k.t));
+            let (ar, am, dxa, vol) = (self.ar.as_mut_ptr(), self.am.as_mut_ptr(), self.dxa.as_mut_ptr(), self.vol.as_mut_ptr());
+            let (ast, amst, dxst) = (self.ast.as_ptr(), self.amst.as_ptr(), self.dxst.as_ptr());
+            let (iap, iamp, hl, hr, raw) = (self.ia.as_mut_ptr(), self.iam.as_mut_ptr(), self.hl.as_mut_ptr(), self.hr.as_mut_ptr(), self.raw.as_mut_ptr());
+            let (ws, gc, gtc, tcs) = (self.ws.as_mut_ptr(), self.gc.as_mut_ptr(), self.gtc.as_mut_ptr(), self.tcs.as_mut_ptr());
+            let (wmask, perim, viscf, plain) = (self.wmask.as_ptr(), self.perim.as_ptr(), self.viscf.as_ptr(), self.plain.as_ptr());
+            for i in (0..self.np).step_by(4) {
+                let a = vmaxq_f32(vmlaq_f32(vld1q_f32(ar.add(i)), vld1q_f32(ast.add(i)), gf), z);
+                vst1q_f32(ar.add(i), a);
+                let m = vminq_f32(vmaxq_f32(vmlaq_f32(vld1q_f32(am.add(i)), vld1q_f32(amst.add(i)), gf), z), a);
+                vst1q_f32(am.add(i), m);
+                let d = vmlaq_f32(vld1q_f32(dxa.add(i)), vld1q_f32(dxst.add(i)), gf);
+                vst1q_f32(dxa.add(i), d);
+                let ia = neon::recip(vmaxq_f32(a, tiny));
+                vst1q_f32(iap.add(i), ia);
+                vst1q_f32(iamp.add(i), neon::recip(vmaxq_f32(m, tiny)));
+                let sa = neon::sqrt(a);
+                vst1q_f32(hl.add(i), vmulq_f32(d, ia));
+                let pd = vmulq_f32(vld1q_f32(perim.add(i)), d);
+                vst1q_f32(hr.add(i), vmulq_f32(vmulq_f32(vmulq_f32(pd, sa), vmulq_f32(ia, ia)), vld1q_f32(viscf.add(i))));
+                let v = vmulq_f32(vmaxq_f32(a, min_a), d);
+                vst1q_f32(raw.add(i), vmulq_f32(vsubq_f32(vld1q_f32(vol.add(i)), v), inv_tg));
+                vst1q_f32(vol.add(i), v);
+                let s = vbslq_f32(vcgtq_f32(a, min_a), sa, sq_min);
+                vst1q_f32(ws.add(i), vmulq_f32(vmulq_f32(vld1q_f32(wmask.add(i)), pd), s));
+                let c = vmulq_f32(v, inv_rc2);
+                vst1q_f32(gc.add(i), c);
+                let tc = vmulq_f32(t, neon::recip(c));
+                vst1q_f32(gtc.add(i), tc);
+                let simple = vandq_u32(vandq_u32(vcgtq_f32(vld1q_f32(plain.add(i)), z), vcgeq_f32(a, cl)), vcgeq_f32(m, cl));
+                vst1q_f32(tcs.add(i), vbslq_f32(simple, tc, z));
+            }
+        }
+    }
+
+    fn geo_links(&mut self, k: &GeoK) {
+        use core::arch::arm::*;
+        unsafe {
+            let z = vdupq_n_f32(0.0);
+            let one = vdupq_n_f32(1.0);
+            let tenth = vdupq_n_f32(0.1);
+            let (cl, hrho, hvisc, inv_t) = (vdupq_n_f32(k.cl), vdupq_n_f32(k.hrho), vdupq_n_f32(k.hvisc), vdupq_n_f32(k.inv_t));
+            let (ar, am, iap, iamp, hl, hr, islink) = (self.ar.as_ptr(), self.am.as_ptr(), self.ia.as_ptr(), self.iam.as_ptr(), self.hl.as_ptr(), self.hr.as_ptr(), self.islink.as_ptr());
+            let (lae, llp, lmom, lub) = (self.lae.as_mut_ptr(), self.llp.as_mut_ptr(), self.lmom.as_mut_ptr(), self.lub.as_ptr());
+            let (lopen, lbl, lbq, lkf, lkb) = (self.lopen.as_mut_ptr(), self.lbl.as_mut_ptr(), self.lbq.as_mut_ptr(), self.lkf.as_mut_ptr(), self.lkb.as_mut_ptr());
+            for i in (0..self.np).step_by(4) {
+                let (aa, ab, ma, mb) = (vld1q_f32(ar.add(i)), vld1q_f32(ar.add(i + 1)), vld1q_f32(am.add(i)), vld1q_f32(am.add(i + 1)));
+                let ae = vminq_f32(ma, mb);
+                vst1q_f32(lae.add(i), ae);
+                let open = vandq_u32(vandq_u32(vcgtq_f32(vld1q_f32(islink.add(i)), z), vcgeq_f32(vminq_f32(aa, ab), cl)), vcgeq_f32(ae, cl));
+                let l = vmulq_f32(hrho, vaddq_f32(vld1q_f32(hl.add(i)), vld1q_f32(hl.add(i + 1))));
+                let r = vmulq_f32(hvisc, vaddq_f32(vld1q_f32(hr.add(i)), vld1q_f32(hr.add(i + 1))));
+                let ef = vmaxq_f32(vsubq_f32(vld1q_f32(iamp.add(i)), vld1q_f32(iap.add(i + 1))), z);
+                let eb = vmaxq_f32(vsubq_f32(vld1q_f32(iamp.add(i + 1)), vld1q_f32(iap.add(i))), z);
+                let (ef2, eb2) = (vmulq_f32(ef, ef), vmulq_f32(eb, eb));
+                let mut kf = vmulq_f32(hrho, vmlaq_f32(ef2, tenth, eb2));
+                let mut kb = vmulq_f32(hrho, vmlaq_f32(eb2, tenth, ef2));
+                if k.symmetric {
+                    let km = vmaxq_f32(kf, kb);
+                    kf = km;
+                    kb = km;
+                }
+                if k.energy_safe {
+                    let grow = vandq_u32(open, vcltq_f32(l, vld1q_f32(llp.add(i))));
+                    let m0 = vld1q_f32(lmom.add(i));
+                    vst1q_f32(lmom.add(i), vbslq_f32(grow, vmulq_f32(l, vld1q_f32(lub.add(i + 1))), m0));
+                }
+                vst1q_f32(llp.add(i), vbslq_f32(open, l, vld1q_f32(llp.add(i))));
+                vst1q_f32(lopen.add(i), vbslq_f32(open, one, z));
+                vst1q_f32(lbl.add(i), vbslq_f32(open, l, z));
+                vst1q_f32(lbq.add(i), vbslq_f32(open, vmlaq_f32(r, l, inv_t), one));
+                vst1q_f32(lkf.add(i), vbslq_f32(open, kf, z));
+                vst1q_f32(lkb.add(i), vbslq_f32(open, kb, z));
+            }
+        }
+    }
+
+    fn vol_source(&mut self, c: f32) {
+        use core::arch::arm::*;
+        unsafe {
+            let cv = vdupq_n_f32(c);
+            let (sp, s1, s2, fs) = (self.spill.as_ptr(), self.vs1.as_mut_ptr(), self.vs2.as_mut_ptr(), self.fs.as_mut_ptr());
+            for i in (0..self.np).step_by(4) {
+                let a = vld1q_f32(s1.add(i));
+                let a = vmlaq_f32(a, cv, vsubq_f32(vld1q_f32(sp.add(i)), a));
+                vst1q_f32(s1.add(i), a);
+                let b = vld1q_f32(s2.add(i));
+                let b = vmlaq_f32(b, cv, vsubq_f32(a, b));
+                vst1q_f32(s2.add(i), b);
+                vst1q_f32(fs.add(i), b);
+            }
+        }
+    }
+
+    fn links(&mut self, inv_t: f32) {
+        use core::arch::arm::*;
+        unsafe {
+            let it = vdupq_n_f32(inv_t);
+            let zero = vdupq_n_f32(0.0);
+            let (p, ps, m, ub) = (self.p.as_ptr(), self.lpsrc.as_ptr(), self.lmom.as_mut_ptr(), self.lub.as_mut_ptr());
+            let (kf, kb, bq, bl, op) = (self.lkf.as_ptr(), self.lkb.as_ptr(), self.lbq.as_ptr(), self.lbl.as_ptr(), self.lopen.as_ptr());
+            for i in (0..self.np).step_by(4) {
+                let dp = vsubq_f32(vld1q_f32(p.add(i)), vld1q_f32(p.add(i + 1)));
+                let c = vmlaq_f32(vaddq_f32(dp, vld1q_f32(ps.add(i))), vld1q_f32(m.add(i)), it);
+                let kk = vbslq_f32(vcgeq_f32(c, zero), vld1q_f32(kf.add(i)), vld1q_f32(kb.add(i)));
+                let den = vmlaq_f32(vld1q_f32(bq.add(i)), kk, vabsq_f32(vld1q_f32(ub.add(i + 1))));
+                let u = vmulq_f32(vmulq_f32(c, neon::recip(den)), vld1q_f32(op.add(i)));
+                vst1q_f32(ub.add(i + 1), u);
+                vst1q_f32(m.add(i), vmulq_f32(vld1q_f32(bl.add(i)), u));
+            }
+        }
+    }
+
+    fn link_flows(&mut self) {
+        use core::arch::arm::*;
+        unsafe {
+            let (ub, fs) = (self.lub.as_ptr(), self.fs.as_mut_ptr());
+            for i in (0..self.np).step_by(4) {
+                let d = vsubq_f32(vld1q_f32(ub.add(i)), vld1q_f32(ub.add(i + 1)));
+                vst1q_f32(fs.add(i), vaddq_f32(vld1q_f32(fs.add(i)), d));
+            }
+        }
+    }
+
+    fn walls(&mut self, t: f32) -> f32 {
+        use core::arch::arm::*;
+        unsafe {
+            let tv = vdupq_n_f32(t);
+            let mut acc = vdupq_n_f32(0.0);
+            let (p, wv, wy, fs) = (self.p.as_ptr(), self.wv.as_mut_ptr(), self.wy.as_mut_ptr(), self.fs.as_mut_ptr());
+            let (wn, wk, wi, ws, wr) = (self.wn.as_ptr(), self.wk.as_ptr(), self.winv.as_ptr(), self.ws.as_ptr(), self.wrad.as_ptr());
+            for i in (0..self.np).step_by(4) {
+                let y = vld1q_f32(wy.add(i));
+                let num = vmlsq_f32(vmlaq_f32(vld1q_f32(p.add(i)), vld1q_f32(wn.add(i)), vld1q_f32(wv.add(i))), vld1q_f32(wk.add(i)), y);
+                let v = vmulq_f32(num, vld1q_f32(wi.add(i)));
+                vst1q_f32(wv.add(i), v);
+                vst1q_f32(wy.add(i), vmlaq_f32(y, tv, v));
+                let uw = vmulq_f32(vld1q_f32(ws.add(i)), v);
+                vst1q_f32(fs.add(i), vsubq_f32(vld1q_f32(fs.add(i)), uw));
+                acc = vmlaq_f32(acc, uw, vld1q_f32(wr.add(i)));
+            }
+            let s = vadd_f32(vget_low_f32(acc), vget_high_f32(acc));
+            vget_lane_f32::<0>(s) + vget_lane_f32::<1>(s)
+        }
+    }
+
+    fn nodes(&mut self) {
+        use core::arch::arm::*;
+        unsafe {
+            let (p, tc, fs) = (self.p.as_mut_ptr(), self.tcs.as_ptr(), self.fs.as_ptr());
+            for i in (0..self.np).step_by(4) {
+                vst1q_f32(p.add(i), vmlaq_f32(vld1q_f32(p.add(i)), vld1q_f32(tc.add(i)), vld1q_f32(fs.add(i))));
+            }
+        }
+    }
+}

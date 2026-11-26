@@ -11,5 +11,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 smallvec = "1"
 
+[features]
+# MPC port: NEON loops in the single-precision airway step on 32-bit ARM (needs nightly Rust)
+neon = []
+
 [dev-dependencies]
 flate2 = "1"

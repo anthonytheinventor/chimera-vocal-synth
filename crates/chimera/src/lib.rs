@@ -4,6 +4,10 @@
 //! transcendental math goes through [`math`] (pure-Rust libm), so native and wasm32 builds
 //! render bit-identical samples. Voices are `Send` and allocate nothing while rendering.
 
+// MPC port: the airway's single-precision step uses NEON intrinsics on 32-bit ARM, still
+// unstable there (nightly Rust, `--features neon`); other builds run its scalar loops.
+#![cfg_attr(all(target_arch = "arm", feature = "neon"), feature(stdarch_arm_neon_intrinsics))]
+
 pub mod math;
 pub mod physics;
 

@@ -404,6 +404,12 @@ impl HumanVoice {
     }
 
     /// Compute the tract's geometry every `n` control steps (1 = every step), gliding between.
+    /// Run the airway's per-sample step in single precision, vectorized with NEON on 32-bit ARM
+    /// (MPC port; `AirwayNetwork::set_fast`). Off by default.
+    pub fn set_fast_airway(&mut self, on: bool) {
+        self.airway.net.set_fast(on);
+    }
+
     /// Whether a contact correction recomputes the geometry in the same step (default true; MPC
     /// port: false saves that second geometry pass, the correction applying one geometry step later).
     pub fn set_contact_reapply(&mut self, on: bool) {
@@ -559,7 +565,22 @@ impl HumanVoice {
     }
 
     /// Control-rate update: articulator dynamics, geometry → areas, breath, pitch.
+    /// One control step. With the fast airway, its state is in the f64 arrays for the step's
+    /// control-rate work (flows read, decayed state flushed, the idle test) and back after.
     fn control(&mut self) {
+        // idle, no step ran since the last sync and the two copies agree: skip both copies while
+        // it stays idle
+        let was_idle = self.idle;
+        if !was_idle {
+            self.airway.net.fast_export();
+        }
+        self.control_step();
+        if !(was_idle && self.idle) {
+            self.airway.net.fast_import();
+        }
+    }
+
+    fn control_step(&mut self) {
         let dt = self.ctrl_every as f64 / self.fs;
         let t = self.clock;
         let mut breath_act = 0.0;
