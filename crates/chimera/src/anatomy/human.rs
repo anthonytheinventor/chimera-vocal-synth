@@ -14,7 +14,7 @@
 //! Real time: `compute` writes into a caller's [`HumanFrame`] and keeps every temporary in the
 //! tract's own buffers, so a voice computing a frame per control step allocates nothing once warm.
 
-use super::geom::{Polyline, Vec2, add, arc, bezier2, bezier3, catmull_rom, dist, lerp_v, norm, polar, ray_crossings, ray_polyline, rotate_about, scale, sub, tangent_angle, v};
+use super::geom::{BOX_SEGS, Polyline, Vec2, add, arc, bezier2, bezier3, build_boxes, catmull_rom, dist, lerp_v, norm, polar, ray_crossings_ix, ray_polyline_ix, rotate_about, scale, sub, tangent_angle, v};
 use crate::math::{PI, atan2, clamp, cos, hyp as hypot, js_max, js_min, lerp, pow, sin, smoothstep, sqrt};
 use serde::{Deserialize, Serialize};
 
@@ -568,6 +568,10 @@ struct Scratch {
     under: Vec<Vec2>,
     back: Vec<Vec2>,
     roof: Polyline,
+    /// box indexes of outer, inner and roof for the ray and projection queries (rebuilt each frame)
+    outer_box: Vec<[f64; 4]>,
+    inner_box: Vec<[f64; 4]>,
+    roof_box: Vec<[f64; 4]>,
     cum: Vec<f64>,
     tip_pts: Vec<Vec2>,
     outline: Polyline,
@@ -590,6 +594,9 @@ impl Scratch {
             vel_oral: pts(),
             vel_nasal: pts(),
             outer: line(),
+            outer_box: Vec::with_capacity(POINTS / BOX_SEGS + 1),
+            inner_box: Vec::with_capacity(POINTS / BOX_SEGS + 1),
+            roof_box: Vec::with_capacity(POINTS / BOX_SEGS + 1),
             inner: line(),
             upper_lip_in: pts(),
             lower_lip_in: pts(),
@@ -940,9 +947,12 @@ impl HumanVocalTract {
         let n_ph = 12usize;
         let mut split_index: i32 = -1;
         let teeth_idx;
+        build_boxes(&sc.outer, &mut sc.outer_box);
+        build_boxes(&sc.inner, &mut sc.inner_box);
         {
             let outer = &sc.outer;
             let inner = &sc.inner;
+            let (outer_box, inner_box) = (&sc.outer_box, &sc.inner_box);
             let tmp = &mut sc.tmp;
             let cross_t = &mut sc.cross_t;
             let cross_exit = &mut sc.cross_exit;
@@ -952,7 +962,7 @@ impl HumanVocalTract {
             // roof: tissue the ray passes through on the way (a curled tip with air beneath it) is taken
             // out by its thickness, so a layer that vanishes as the ray grazes it changes nothing.
             let mut fan_inner = |o: Vec2, dir: Vec2, t_out: f64, tmp: &mut [f64]| -> f64 {
-                let n = ray_crossings(o.x, o.y, dir.x, dir.y, inner, 0.0, t_out + 1.5 * k, cross_t, cross_exit);
+                let n = ray_crossings_ix(o.x, o.y, dir.x, dir.y, inner, inner_box, 0.0, t_out + 1.5 * k, cross_t, cross_exit);
                 // sort the crossings along the ray (there are only a few)
                 for i in 1..n {
                     let (t, e) = (cross_t[i], cross_exit[i]);
@@ -972,7 +982,7 @@ impl HumanVocalTract {
                     i = 1;
                 } else {
                     let back = 2.5 * k;
-                    let n_back = ray_polyline(o.x, o.y, -dir.x, -dir.y, inner, 0.0, back, tmp);
+                    let n_back = ray_polyline_ix(o.x, o.y, -dir.x, -dir.y, inner, inner_box, 0.0, back, tmp);
                     let mut tb = back;
                     for q in 0..n_back {
                         tb = js_min(tb, tmp[q]);
@@ -995,7 +1005,7 @@ impl HumanVocalTract {
             // or in front of all tissue they measure)
             let mut measure = |o: Vec2, dir: Vec2, max_len: f64, fan: bool| -> Option<Measured> {
                 // walk from o along dir: last inner crossing before the first outer crossing
-                let n_out = ray_polyline(o.x, o.y, dir.x, dir.y, outer, 0.0, max_len, tmp);
+                let n_out = ray_polyline_ix(o.x, o.y, dir.x, dir.y, outer, outer_box, 0.0, max_len, tmp);
                 if n_out == 0 {
                     return None;
                 }
@@ -1007,7 +1017,7 @@ impl HumanVocalTract {
                 if fan {
                     t_in = fan_inner(o, dir, t_out, tmp);
                 } else {
-                    let n_in = ray_polyline(o.x, o.y, dir.x, dir.y, inner, 0.0, t_out + 1.5 * k, tmp);
+                    let n_in = ray_polyline_ix(o.x, o.y, dir.x, dir.y, inner, inner_box, 0.0, t_out + 1.5 * k, tmp);
                     t_in = f64::NEG_INFINITY;
                     for i in 0..n_in {
                         if tmp[i] > t_in && tmp[i] < t_out + 1.5 * k {
@@ -1095,6 +1105,7 @@ impl HumanVocalTract {
         for i in 1..roof.xs.len() {
             cum[i] = cum[i - 1] + hypot(roof.xs[i] - roof.xs[i - 1], roof.ys[i] - roof.ys[i - 1]);
         }
+        build_boxes(roof, &mut sc.roof_box);
         sc.tip_pts.clear();
         sc.tip_pts.extend_from_slice(&sc.blade[2..]);
         sc.tip_pts.extend_from_slice(&sc.under[1..3]);
@@ -1131,7 +1142,7 @@ impl HumanVocalTract {
                     continue;
                 }
                 // only rays ending on the oral roof, fading out (not switching off) as they leave it
-                let pr = project_on(roof, cum, g.outer.x, g.outer.y);
+                let pr = project_on_ix(roof, &sc.roof_box, cum, g.outer.x, g.outer.y);
                 let on_roof = 1.0 - smoothstep(0.15 * k, 0.25 * k, pr.dist);
                 if on_roof <= 0.0 {
                     continue;
@@ -1440,6 +1451,52 @@ fn project_on(pl: &Polyline, cum: &[f64], px: f64, py: f64) -> Projection {
             let cross = ex * (py - ay) - ey * (px - ax);
             sign = if cross < 0.0 { 1.0 } else { -1.0 };
             bseg = i;
+        }
+    }
+    let best = best.sqrt();
+    Projection { s: bs, dist: best, signed: sign * best, x: bx, y: by, seg: bseg }
+}
+
+/// [`project_on`] with a box index (MPC port): a run of segments is skipped when even its bounding
+/// box is farther than the best distance so far (with a margin for rounding), so the nearest
+/// segment, and every value computed from it, is the scan's.
+fn project_on_ix(pl: &Polyline, boxes: &[[f64; 4]], cum: &[f64], px: f64, py: f64) -> Projection {
+    let mut best = f64::INFINITY;
+    let (mut bs, mut bx, mut by, mut sign, mut bseg) = (0.0, 0.0, 0.0, 1.0, 0usize);
+    let nseg = pl.xs.len().saturating_sub(1);
+    for (c, b) in boxes.iter().enumerate() {
+        let gx = if px < b[0] { b[0] - px } else if px > b[2] { px - b[2] } else { 0.0 };
+        let gy = if py < b[1] { b[1] - py } else if py > b[3] { py - b[3] } else { 0.0 };
+        if gx * gx + gy * gy > best * (1.0 + 1e-9) + 1e-18 {
+            continue;
+        }
+        let i0 = c * BOX_SEGS;
+        for i in i0..(i0 + BOX_SEGS).min(nseg) {
+            let (ax, ay) = (pl.xs[i], pl.ys[i]);
+            let (ex, ey) = (pl.xs[i + 1] - ax, pl.ys[i + 1] - ay);
+            let l2 = ex * ex + ey * ey;
+            if l2 < 1e-12 {
+                continue;
+            }
+            let mut t = ((px - ax) * ex + (py - ay) * ey) / l2;
+            t = if t < 0.0 {
+                0.0
+            } else if t > 1.0 {
+                1.0
+            } else {
+                t
+            };
+            let (qx, qy) = (ax + ex * t, ay + ey * t);
+            let d2 = (px - qx) * (px - qx) + (py - qy) * (py - qy);
+            if d2 < best {
+                best = d2;
+                bs = cum[i] + t * sqrt(l2);
+                bx = qx;
+                by = qy;
+                let cross = ex * (py - ay) - ey * (px - ax);
+                sign = if cross < 0.0 { 1.0 } else { -1.0 };
+                bseg = i;
+            }
         }
     }
     let best = best.sqrt();

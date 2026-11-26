@@ -101,6 +101,90 @@ impl Polyline {
     }
 }
 
+/// Segments per bounding box in a polyline's box index (see [`build_boxes`]).
+pub const BOX_SEGS: usize = 16;
+
+/// A box index of a polyline for the `*_ix` queries (MPC port): the bounding box
+/// `[min x, min y, max x, max y]` of each run of `BOX_SEGS` segments. A query skips a box only
+/// when no segment in it can give a result, so the answers are the scan's, in the same order.
+/// Rebuild it whenever the polyline changes.
+pub fn build_boxes(pl: &Polyline, out: &mut Vec<[f64; 4]>) {
+    out.clear();
+    let nseg = pl.xs.len().saturating_sub(1);
+    let mut i0 = 0;
+    while i0 < nseg {
+        let i1 = (i0 + BOX_SEGS).min(nseg);
+        let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        for i in i0..=i1 {
+            let (x, y) = (pl.xs[i], pl.ys[i]);
+            b[0] = if x < b[0] { x } else { b[0] };
+            b[1] = if y < b[1] { y } else { b[1] };
+            b[2] = if x > b[2] { x } else { b[2] };
+            b[3] = if y > b[3] { y } else { b[3] };
+        }
+        out.push(b);
+        i0 = i1;
+    }
+}
+
+/// True when every point of the box lies clearly on one side of the line through o along d, so
+/// no segment inside can cross it (the side test is linear: its extremes are at the corners; the
+/// margin covers rounding, so a box is kept whenever in doubt).
+#[inline]
+fn box_one_side(ox: f64, oy: f64, dx: f64, dy: f64, b: &[f64; 4]) -> bool {
+    let f = |x: f64, y: f64| dx * (y - oy) - dy * (x - ox);
+    let (f0, f1, f2, f3) = (f(b[0], b[1]), f(b[2], b[1]), f(b[0], b[3]), f(b[2], b[3]));
+    let lo = f0.min(f1).min(f2.min(f3));
+    let hi = f0.max(f1).max(f2.max(f3));
+    let eps = 1e-9 * (1.0 + dx.abs() + dy.abs());
+    lo > eps || hi < -eps
+}
+
+/// [`ray_polyline`] with a box index from [`build_boxes`]: the same crossings in the same order.
+#[allow(clippy::too_many_arguments)]
+pub fn ray_polyline_ix(ox: f64, oy: f64, dx: f64, dy: f64, pl: &Polyline, boxes: &[[f64; 4]], t_min: f64, t_max: f64, out: &mut [f64]) -> usize {
+    let mut n = 0;
+    let (xs, ys) = (&pl.xs, &pl.ys);
+    let nseg = xs.len().saturating_sub(1);
+    for (c, b) in boxes.iter().enumerate() {
+        if box_one_side(ox, oy, dx, dy, b) {
+            continue;
+        }
+        let i0 = c * BOX_SEGS;
+        for i in i0..(i0 + BOX_SEGS).min(nseg) {
+            let t = crossing_t(ox, oy, dx, dy, xs[i], ys[i], xs[i + 1], ys[i + 1]);
+            if t >= t_min && t <= t_max && n < out.len() {
+                out[n] = t;
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// [`ray_crossings`] with a box index from [`build_boxes`]: the same crossings in the same order.
+#[allow(clippy::too_many_arguments)]
+pub fn ray_crossings_ix(ox: f64, oy: f64, dx: f64, dy: f64, pl: &Polyline, boxes: &[[f64; 4]], t_min: f64, t_max: f64, out_t: &mut [f64], exit: &mut [bool]) -> usize {
+    let mut n = 0;
+    let (xs, ys) = (&pl.xs, &pl.ys);
+    let nseg = xs.len().saturating_sub(1);
+    for (c, b) in boxes.iter().enumerate() {
+        if box_one_side(ox, oy, dx, dy, b) {
+            continue;
+        }
+        let i0 = c * BOX_SEGS;
+        for i in i0..(i0 + BOX_SEGS).min(nseg) {
+            let t = crossing_t(ox, oy, dx, dy, xs[i], ys[i], xs[i + 1], ys[i + 1]);
+            if t >= t_min && t <= t_max && n < out_t.len() {
+                out_t[n] = t;
+                exit[n] = dx * (ys[i + 1] - ys[i]) - dy * (xs[i + 1] - xs[i]) < 0.0;
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
 /// All intersections of the ray o + t·d (t in [t_min, t_max]) with a polyline.
 /// Writes parameters t into `out` and returns their count.
 #[allow(clippy::too_many_arguments)]
