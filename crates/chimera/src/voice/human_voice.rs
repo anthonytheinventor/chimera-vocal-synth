@@ -376,6 +376,11 @@ impl HumanVoice {
         self.score.clear();
     }
 
+    /// Update the airway's geometry every `n` samples (see `AirwayNetwork::geo_every`).
+    pub fn set_geo_every(&mut self, n: usize) {
+        self.airway.net.geo_every = n.max(1);
+    }
+
     /// Compute the tract's geometry every `n` control steps (1 = every step), gliding between.
     pub fn set_anat_every(&mut self, n: usize) {
         self.anat_every = n.max(1);

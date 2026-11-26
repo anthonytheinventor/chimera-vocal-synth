@@ -262,6 +262,18 @@ pub struct AirwayNetwork {
     pub energy_safe: bool,
     /// diagnostics: use the larger kinetic coefficient for both flow directions
     pub symmetric_kinetic: bool,
+    /// MPC port: the geometry (node areas, lengths, the moving-wall source, and every series
+    /// branch's inertance, resistance and jet losses) is updated every `geo_every` samples, the
+    /// ramps taking that many steps at once; pressures, flows, ports (the glottis), walls, noise and
+    /// radiation still run every sample. 1 = every sample.
+    pub geo_every: usize,
+    geo_phase: usize,
+    geo_lsum: Vec<f64>,
+    g_open: Vec<bool>,
+    g_l: Vec<f64>,
+    g_r: Vec<f64>,
+    g_kf: Vec<f64>,
+    g_kb: Vec<f64>,
     /// current section length (cm)
     pub dx: Vec<f64>,
     dx_target: Vec<f64>,
@@ -376,6 +388,14 @@ impl AirwayNetwork {
             enable_volume_source: true,
             enable_junction_floor: true,
             energy_safe: true,
+            geo_every: 1,
+            geo_phase: 0,
+            geo_lsum: Vec::new(),
+            g_open: Vec::new(),
+            g_l: Vec::new(),
+            g_r: Vec::new(),
+            g_kf: Vec::new(),
+            g_kb: Vec::new(),
             symmetric_kinetic: false,
             dx: Vec::new(),
             dx_target: Vec::new(),
@@ -603,6 +623,12 @@ impl AirwayNetwork {
         self.port_half = vec![false; b];
         self.port_extra_r = zf(b);
         self.branch_area = zf(b);
+        self.geo_lsum = zf(n);
+        self.g_open = vec![false; b];
+        self.g_l = zf(b);
+        self.g_r = zf(b);
+        self.g_kf = zf(b);
+        self.g_kb = zf(b);
         for j in 0..b {
             if let Some(s) = self.port_specs[j] {
                 self.port_area[j] = s.area;
@@ -706,6 +732,7 @@ impl AirwayNetwork {
 
     /// Prepare per-sample linear ramps toward the targets over `samples` internal samples.
     pub fn begin_block(&mut self, samples: usize) {
+        self.geo_phase = 0;
         let inv = 1.0 / js_max(1.0, samples as f64);
         let mut max_p = 0.0;
         for k in 0..self.n_nodes {
@@ -839,76 +866,159 @@ impl AirwayNetwork {
         //    the split keeps mass conserved.
         let sq = self.squeeze_area;
         let vol_on = self.enable_volume_source;
-        if vol_on {
-            self.spill.fill(0.0);
-        }
-        {
-            // Every array borrowed once as a slice of length n (MPC port): through `self` the
-            // compiler reloaded each Vec's pointer and checked its bounds at every access, about a
-            // quarter of this loop's instructions on the 32-bit MPC. Same arithmetic, same order.
-            let area = &mut self.area[..n];
-            let amin = &mut self.amin[..n];
-            let dx = &mut self.dx[..n];
-            let inj = &mut self.spill[..n]; // the per-node raw injection accumulator
-            let (area_step, amin_step, dx_step) = (&self.area_step[..n], &self.amin_step[..n], &self.dx_step[..n]);
-            let (inv_a, inv_amin, sqrt_a) = (&mut self.inv_a[..n], &mut self.inv_amin[..n], &mut self.sqrt_a[..n]);
-            let (half_l, half_r) = (&mut self.half_l[..n], &mut self.half_r[..n]);
-            let (wall_perim, visc_f, amin_target) = (&self.wall_perim[..n], &self.visc_f[..n], &self.amin_target[..n]);
-            let (vol, inv_lsum, flow_sum, ext_flow) = (&mut self.vol[..n], &mut self.inv_lsum[..n], &mut self.flow_sum[..n], &mut self.ext_flow[..n]);
-            let (nbr_start, nbr_list) = (&self.nbr_start[..], &self.nbr_list[..]);
-            for k in 0..n {
-                let mut a = area[k] + area_step[k];
-                if a < 0.0 {
-                    a = 0.0;
-                }
-                area[k] = a;
-                let mut am = amin[k] + amin_step[k];
-                if am < 0.0 {
-                    am = 0.0;
-                }
-                let amk = if am > a { a } else { am };
-                amin[k] = amk;
-                dx[k] += dx_step[k];
-                let d = dx[k];
-                let ia = 1.0 / (if a > 1e-6 { a } else { 1e-6 });
-                inv_a[k] = ia;
-                inv_amin[k] = 1.0 / (if amk > 1e-6 { amk } else { 1e-6 });
-                let sa = sqrt(a);
-                sqrt_a[k] = sa;
-                half_l[k] = d * ia;
-                half_r[k] = wall_perim[k] * d * sa * ia * ia * visc_f[k];
-                let v = (if a > min_a { a } else { min_a }) * d;
-                if vol_on {
-                    let raw = -(v - vol[k]) * inv_t;
-                    let ae = if amin[k] < a { amin[k] } else { a }; // a node sealed at its minimum cannot hold air either
-                    if raw != 0.0 && ae < sq {
-                        let tt = ae / sq;
-                        let keep = tt * tt * (3.0 - 2.0 * tt);
-                        inj[k] += raw * keep;
-                        let sp = raw * (1.0 - keep);
-                        let (s0, s1) = (nbr_start[k], nbr_start[k + 1]);
-                        let mut n_open = 0usize;
-                        for e in s0..s1 {
-                            let m = nbr_list[e];
-                            if js_min(area[m], amin[m]) >= sq || amin_target[m] >= sq {
-                                n_open += 1;
-                            }
-                        }
-                        if n_open > 0 {
-                            let share = sp / n_open as f64;
+        let visc = sqrt((RHO * MU * self.viscous_omega) / 2.0) * self.viscous_scale;
+        let closed = self.closed_area;
+        let half_rho = 0.5 * RHO;
+        let symmetric = self.symmetric_kinetic;
+        if self.geo_phase == 0 {
+            // the geometry, `geo_every` samples at a time (x * 1.0 and x * (1/1) are exact, so
+            // geo_every = 1 computes what the per-sample code did)
+            let gf = self.geo_every as f64;
+            let inv_g = 1.0 / gf;
+            if vol_on {
+                self.spill.fill(0.0);
+            }
+            {
+                // Every array borrowed once as a slice of length n (MPC port): through `self` the
+                // compiler reloaded each Vec's pointer and checked its bounds at every access.
+                let area = &mut self.area[..n];
+                let amin = &mut self.amin[..n];
+                let dx = &mut self.dx[..n];
+                let inj = &mut self.spill[..n]; // the per-node raw injection accumulator
+                let (area_step, amin_step, dx_step) = (&self.area_step[..n], &self.amin_step[..n], &self.dx_step[..n]);
+                let (inv_a, inv_amin, sqrt_a) = (&mut self.inv_a[..n], &mut self.inv_amin[..n], &mut self.sqrt_a[..n]);
+                let (half_l, half_r) = (&mut self.half_l[..n], &mut self.half_r[..n]);
+                let (wall_perim, visc_f, amin_target) = (&self.wall_perim[..n], &self.visc_f[..n], &self.amin_target[..n]);
+                let vol = &mut self.vol[..n];
+                let (nbr_start, nbr_list) = (&self.nbr_start[..], &self.nbr_list[..]);
+                for k in 0..n {
+                    let mut a = area[k] + area_step[k] * gf;
+                    if a < 0.0 {
+                        a = 0.0;
+                    }
+                    area[k] = a;
+                    let mut am = amin[k] + amin_step[k] * gf;
+                    if am < 0.0 {
+                        am = 0.0;
+                    }
+                    let amk = if am > a { a } else { am };
+                    amin[k] = amk;
+                    dx[k] += dx_step[k] * gf;
+                    let d = dx[k];
+                    let ia = 1.0 / (if a > 1e-6 { a } else { 1e-6 });
+                    inv_a[k] = ia;
+                    inv_amin[k] = 1.0 / (if amk > 1e-6 { amk } else { 1e-6 });
+                    let sa = sqrt(a);
+                    sqrt_a[k] = sa;
+                    half_l[k] = d * ia;
+                    half_r[k] = wall_perim[k] * d * sa * ia * ia * visc_f[k];
+                    let v = (if a > min_a { a } else { min_a }) * d;
+                    if vol_on {
+                        // per sample: the change over the geo_every samples, spread evenly
+                        let raw = -(v - vol[k]) * inv_t * inv_g;
+                        let ae = if amin[k] < a { amin[k] } else { a }; // a node sealed at its minimum cannot hold air either
+                        if raw != 0.0 && ae < sq {
+                            let tt = ae / sq;
+                            let keep = tt * tt * (3.0 - 2.0 * tt);
+                            inj[k] += raw * keep;
+                            let sp = raw * (1.0 - keep);
+                            let (s0, s1) = (nbr_start[k], nbr_start[k + 1]);
+                            let mut n_open = 0usize;
                             for e in s0..s1 {
                                 let m = nbr_list[e];
                                 if js_min(area[m], amin[m]) >= sq || amin_target[m] >= sq {
-                                    inj[m] += share;
+                                    n_open += 1;
                                 }
                             }
-                        } // else: fully sealed pocket, the squeezed air leaves laterally (absorbed)
-                    } else {
-                        inj[k] += raw;
+                            if n_open > 0 {
+                                let share = sp / n_open as f64;
+                                for e in s0..s1 {
+                                    let m = nbr_list[e];
+                                    if js_min(area[m], amin[m]) >= sq || amin_target[m] >= sq {
+                                        inj[m] += share;
+                                    }
+                                }
+                            } // else: fully sealed pocket, the squeezed air leaves laterally (absorbed)
+                        } else {
+                            inj[k] += raw;
+                        }
+                    }
+                    vol[k] = v;
+                }
+            }
+            {
+                // series branches: everything but the flow itself depends on the geometry only
+                let (area, amin, inv_a, inv_amin) = (&self.area[..n], &self.amin[..n], &self.inv_a[..n], &self.inv_amin[..n]);
+                let (half_l, half_r, is_j) = (&self.half_l[..n], &self.half_r[..n], &self.is_junction[..n]);
+                let geo_lsum = &mut self.geo_lsum[..n];
+                let (b_a, b_b, b_kind) = (&self.b_a[..nb], &self.b_b[..nb], &self.b_kind[..nb]);
+                let branch_area = &mut self.branch_area[..nb];
+                let (g_open, g_l, g_r, g_kf, g_kb) = (&mut self.g_open[..nb], &mut self.g_l[..nb], &mut self.g_r[..nb], &mut self.g_kf[..nb], &mut self.g_kb[..nb]);
+                geo_lsum.fill(0.0);
+                for j in 0..nb {
+                    if b_kind[j] != KIND_SERIES {
+                        continue;
+                    }
+                    let a = b_a[j];
+                    let b = b_b[j];
+                    let aa = area[a];
+                    let ab = area[b];
+                    let ma = amin[a];
+                    let mb = amin[b];
+                    let a_eff = if ma < mb { ma } else { mb };
+                    branch_area[j] = a_eff;
+                    if (if aa < ab { aa } else { ab }) < closed || a_eff < closed {
+                        g_open[j] = false;
+                        continue;
+                    }
+                    g_open[j] = true;
+                    let ia = inv_a[a];
+                    let ib = inv_a[b];
+                    let l = half_rho * (half_l[a] + half_l[b]);
+                    // viscous: R = S·l/A² · sqrt(ρμω/2) with S = perimeter of each half-section
+                    let r = 0.5 * visc * (half_r[a] + half_r[b]);
+                    // Borda–Carnot: the jet leaving the narrowest point of the upstream node expands into
+                    // the downstream node (sub-section minima make short constrictions lossy as they should be)
+                    let ima = inv_amin[a];
+                    let imb = inv_amin[b];
+                    let ef = ima - ib; // a→b
+                    let eb = imb - ia; // b→a
+                    let mut kf = if ef > 0.0 { half_rho * ef * ef } else { 0.0 };
+                    let mut kb = if eb > 0.0 { half_rho * eb * eb } else { 0.0 };
+                    // small contraction (vena contracta) loss entering a narrower node
+                    let cf = imb - ia;
+                    let cb = ima - ib;
+                    if cf > 0.0 {
+                        kf += 0.1 * half_rho * cf * cf;
+                    }
+                    if cb > 0.0 {
+                        kb += 0.1 * half_rho * cb * cb;
+                    }
+                    if symmetric {
+                        let km = if kf > kb { kf } else { kb };
+                        kf = km;
+                        kb = km;
+                    }
+                    g_l[j] = l;
+                    g_r[j] = r;
+                    g_kf[j] = kf;
+                    g_kb[j] = kb;
+                    if is_j[a] | is_j[b] {
+                        let il = 1.0 / l;
+                        geo_lsum[a] += il;
+                        geo_lsum[b] += il;
                     }
                 }
-                vol[k] = v;
-                inv_lsum[k] = 0.0;
+            }
+        }
+        self.geo_phase += 1;
+        if self.geo_phase >= self.geo_every {
+            self.geo_phase = 0;
+        }
+        {
+            let (inv_lsum, flow_sum, ext_flow, geo_lsum) = (&mut self.inv_lsum[..n], &mut self.flow_sum[..n], &mut self.ext_flow[..n], &self.geo_lsum[..n]);
+            for k in 0..n {
+                inv_lsum[k] = geo_lsum[k];
                 flow_sum[k] = ext_flow[k];
                 ext_flow[k] = 0.0;
             }
@@ -931,20 +1041,10 @@ impl AirwayNetwork {
         }
 
         // 3) branches
-        let visc = sqrt((RHO * MU * self.viscous_omega) / 2.0) * self.viscous_scale;
-        let closed = self.closed_area;
-        let half_rho = 0.5 * RHO;
         let enable_energy_safe = self.energy_safe;
-        let symmetric = self.symmetric_kinetic;
         {
-            // the arrays the branch loop reads, borrowed once (checked indexing costs nothing
-            // measurable here, against get_unchecked)
-            let area = &self.area[..n];
-            let amin = &self.amin[..n];
             let inv_a = &self.inv_a[..n];
-            let inv_amin = &self.inv_amin[..n];
             let half_l = &self.half_l[..n];
-            let half_r = &self.half_r[..n];
             let is_j = &self.is_junction[..n];
             let p = &self.p[..n];
             let flow_sum = &mut self.flow_sum[..n];
@@ -954,6 +1054,7 @@ impl AirwayNetwork {
             let branch_area = &mut self.branch_area[..nb];
             let port_area = &mut self.port_area[..nb];
             let (port_area_step, port_len, port_half, port_slit, port_extra_r, port_kin, port_kex) = (&self.port_area_step[..nb], &self.port_len[..nb], &self.port_half[..nb], &self.port_slit[..nb], &self.port_extra_r[..nb], &self.port_kin[..nb], &self.port_kex[..nb]);
+            let (g_open, g_l, g_r, g_kf, g_kb) = (&self.g_open[..nb], &self.g_l[..nb], &self.g_r[..nb], &self.g_kf[..nb], &self.g_kb[..nb]);
             for j in 0..nb {
                 let a = b_a[j];
                 let b = b_b[j];
@@ -961,41 +1062,17 @@ impl AirwayNetwork {
                 let r: f64;
                 let mut kf: f64;
                 let mut kb: f64;
-                let a_eff: f64;
-                if b_kind[j] == KIND_SERIES {
-                    let aa = area[a];
-                    let ab = area[b];
-                    let ma = amin[a];
-                    let mb = amin[b];
-                    a_eff = if ma < mb { ma } else { mb };
-                    if (if aa < ab { aa } else { ab }) < closed || a_eff < closed {
+                let series = b_kind[j] == KIND_SERIES;
+                if series {
+                    if !g_open[j] {
                         u_arr[j] = 0.0;
                         mom[j] = 0.0;
-                        branch_area[j] = a_eff;
                         continue;
                     }
-                    let ia = inv_a[a];
-                    let ib = inv_a[b];
-                    l = half_rho * (half_l[a] + half_l[b]);
-                    // viscous: R = S·l/A² · sqrt(ρμω/2) with S = perimeter of each half-section
-                    r = 0.5 * visc * (half_r[a] + half_r[b]);
-                    // Borda–Carnot: the jet leaving the narrowest point of the upstream node expands into
-                    // the downstream node (sub-section minima make short constrictions lossy as they should be)
-                    let ima = inv_amin[a];
-                    let imb = inv_amin[b];
-                    let ef = ima - ib; // a→b
-                    let eb = imb - ia; // b→a
-                    kf = if ef > 0.0 { half_rho * ef * ef } else { 0.0 };
-                    kb = if eb > 0.0 { half_rho * eb * eb } else { 0.0 };
-                    // small contraction (vena contracta) loss entering a narrower node
-                    let cf = imb - ia;
-                    let cb = ima - ib;
-                    if cf > 0.0 {
-                        kf += 0.1 * half_rho * cf * cf;
-                    }
-                    if cb > 0.0 {
-                        kb += 0.1 * half_rho * cb * cb;
-                    }
+                    l = g_l[j];
+                    r = g_r[j];
+                    kf = g_kf[j];
+                    kb = g_kb[j];
                 } else {
                     port_area[j] += port_area_step[j];
                     let mut ap = port_area[j];
@@ -1003,11 +1080,10 @@ impl AirwayNetwork {
                         port_area[j] = 0.0;
                         ap = 0.0;
                     }
-                    a_eff = ap;
+                    branch_area[j] = ap;
                     if ap < closed {
                         u_arr[j] = 0.0;
                         mom[j] = 0.0;
-                        branch_area[j] = ap;
                         continue;
                     }
                     let ip = 1.0 / ap;
@@ -1027,15 +1103,14 @@ impl AirwayNetwork {
                     let kin = port_kin[j] * half_rho * ip * ip;
                     kf = kin + port_kex[j] * half_rho * (if ex_f > 0.0 { ex_f * ex_f } else { 0.0 });
                     kb = kin + port_kex[j] * half_rho * (if ex_b > 0.0 { ex_b * ex_b } else { 0.0 });
+                    if symmetric {
+                        let km = if kf > kb { kf } else { kb };
+                        kf = km;
+                        kb = km;
+                    }
                 }
-                branch_area[j] = a_eff;
                 // energy-safe momentum transfer when the inertance changes: closing (L↑) conserves
                 // momentum (flow drops), opening (L↓) conserves flow — never injects kinetic energy
-                if symmetric {
-                    let km = if kf > kb { kf } else { kb };
-                    kf = km;
-                    kb = km;
-                }
                 let lp = l_prev[j];
                 let m0 = if enable_energy_safe && l < lp { l * u_arr[j] } else { mom[j] };
                 let c = p[a] - p[b] + psrc[j] + m0 * inv_t;
@@ -1052,7 +1127,7 @@ impl AirwayNetwork {
                 l_prev[j] = l;
                 flow_sum[a] -= u;
                 flow_sum[b] += u;
-                if is_j[a] | is_j[b] {
+                if !series && (is_j[a] | is_j[b]) {
                     let il = 1.0 / l;
                     inv_lsum[a] += il;
                     inv_lsum[b] += il;
