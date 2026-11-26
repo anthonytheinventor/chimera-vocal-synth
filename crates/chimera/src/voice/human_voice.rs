@@ -275,9 +275,15 @@ pub fn oversample_for(fs_out: f64) -> usize {
 impl HumanVoice {
     /// A voice rendering at `fs_out`, simulating at `fs_out · oversample`.
     pub fn new(fs_out: f64, body: HumanBody, oversample: usize) -> Self {
+        Self::with_sections(fs_out, body, oversample, 0.9, 0.5)
+    }
+
+    /// [`HumanVoice::new`] on an airway with the shortest trachea and nasal sections given (see
+    /// [`HumanAirway::with_sections`]; `new` uses 0.9 and 0.5).
+    pub fn with_sections(fs_out: f64, body: HumanBody, oversample: usize, trachea_dx: f64, nasal_dx: f64) -> Self {
         let m = oversample;
         let fs = fs_out * m as f64;
-        let airway = HumanAirway::new(fs, body);
+        let airway = HumanAirway::with_sections(fs, body, trachea_dx, nasal_dx);
         let n_tract = airway.n_ph + airway.n_or;
         let mut v = HumanVoice {
             fs_out,

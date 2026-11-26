@@ -108,6 +108,13 @@ pub struct HumanAirway {
 impl HumanAirway {
     /// `fs`: internal sample rate (Hz).
     pub fn new(fs: f64, body: HumanBody) -> Self {
+        Self::with_sections(fs, body, 0.9, 0.5)
+    }
+
+    /// [`HumanAirway::new`] with the shortest trachea and nasal sections given (cm per unit of body
+    /// scale; `new` uses 0.9 and 0.5). Longer sections mean fewer nodes and a cheaper step, and
+    /// waves above a lower frequency are less accurate there (MPC port: a lean airway).
+    pub fn with_sections(fs: f64, body: HumanBody, trachea_dx: f64, nasal_dx: f64) -> Self {
         let k = body.scale;
         let tract = HumanVocalTract::new(body);
         let mut net = AirwayNetwork::new(fs);
@@ -119,11 +126,11 @@ impl HumanAirway {
         let n_or = (8.0f64).max((or_min_len / dx_min).floor()) as usize;
 
         let tr_len = 12.0 * k;
-        let trachea = net.add_tube(TubeSpec::new("trachea", js_max(6.0, (tr_len / js_max(dx_min, 0.9 * k)).floor()) as usize, tr_len, Area::Uniform(2.5 * k * k)).wall(Some(WALL_TRACHEA)));
+        let trachea = net.add_tube(TubeSpec::new("trachea", js_max(6.0, (tr_len / js_max(dx_min, trachea_dx * k)).floor()) as usize, tr_len, Area::Uniform(2.5 * k * k)).wall(Some(WALL_TRACHEA)));
         let pharynx = net.add_tube(TubeSpec::new("pharynx", n_ph, 8.8 * k, Area::Uniform(3.0 * k * k)).wall(Some(WALL_SOFT)).radiating(0.25).perimeter(1.25));
         let oral = net.add_tube(TubeSpec::new("oral", n_or, 8.3 * k, Area::Uniform(3.0 * k * k)).wall(Some(WALL_SOFT)).radiating(0.25).perimeter(1.5));
         let na_len = 11.4 * k;
-        let n_na = js_max(8.0, (na_len / js_max(dx_min, 0.5 * k)).floor()) as usize;
+        let n_na = js_max(8.0, (na_len / js_max(dx_min, nasal_dx * k)).floor()) as usize;
         let na_areas: Vec<f64> = (0..n_na)
             .map(|i| {
                 let u = (i as f64 + 0.5) / n_na as f64;
