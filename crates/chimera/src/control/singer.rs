@@ -156,11 +156,10 @@ impl Singer {
         let from = self.sounding.take();
         self.scratch.clear();
         let o = LiveNoteOn { body: self.body, vibrato: self.vibrato, tag, legato_from: from.map(|f| (f.syl, f.midi as f64)) };
-        plan_note_on_into(&syl, midi as f64, &o, &mut self.scratch);
-        // with a lookahead, the note starts so its vowel (where the last gesture, the vibrato,
-        // begins) lands `delay` after now; the previous note lets go as this one starts
+        let vowel = plan_note_on_into(&syl, midi as f64, &o, &mut self.scratch);
+        // with a lookahead, the note starts so its held vowel lands `delay` after now; the
+        // previous note lets go as this one starts
         let start = if self.delay > 0.0 {
-            let vowel = self.scratch.last().map_or(0.0, |g| g.t0);
             (self.delay - vowel).max(LEAD)
         } else {
             LEAD
