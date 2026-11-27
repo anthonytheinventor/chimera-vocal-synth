@@ -67,6 +67,21 @@ pub struct Singer {
     /// moves this long after theirs. A host told of the delay (latency) puts the vowels on the
     /// beat. Notes whose consonants need longer than this land their vowel late by the rest.
     pub delay: f64,
+    /// With a lookahead: the last note's ending (release and coda) still to come, so a next note
+    /// whose consonants start sooner can end it in time.
+    ending: Option<Ending>,
+    /// a second plan buffer (a re-planned coda while the next note's plan is in `scratch`)
+    scratch2: Vec<Gesture>,
+}
+
+/// A released note whose ending (vowel release, then coda) lands later, at `at` (voice clock).
+#[derive(Clone, Copy)]
+struct Ending {
+    syl: LiveSyllable,
+    midi: u8,
+    note_tag: f64,
+    tail_tag: Option<f64>,
+    at: f64,
 }
 
 impl Default for Singer {
@@ -90,6 +105,8 @@ impl Singer {
             body: BodyMix::MALE,
             vibrato: 35.0,
             delay: 0.0,
+            ending: None,
+            scratch2: Vec::with_capacity(SCRATCH),
         }
     }
 
@@ -165,6 +182,40 @@ impl Singer {
             LEAD
         };
         let after = start - LEAD;
+        // with a lookahead, the last note's ending may still be ahead, after this note's first
+        // consonant: its vowel lets go and its coda starts as this onset begins, the hand-over
+        // live playing has (the coda overlapping the onset, as the gestures blend)
+        // (live, a note-off and the next note-on at the same moment release at once and schedule
+        // both plans at LEAD; here they share this note's lead, `start`, and release at `after`)
+        if let Some(end) = self.ending.take() {
+            let let_go = e.clock() + after;
+            if end.at > let_go {
+                self.scratch2.clear();
+                if end.tail_tag.is_some() {
+                    plan_note_off_into(&end.syl, end.midi as f64, self.body, &mut self.scratch2);
+                }
+                e.release_at(end.note_tag, let_go);
+                e.release_at(end.note_tag + 1.0, let_go);
+                if let Some(tt) = end.tail_tag {
+                    // the coda planned for later goes (it has not started), and comes at let_go
+                    e.release(tt);
+                    e.release(tt + 1.0);
+                    self.tails.retain(|&t| t != tt);
+                    if !self.scratch2.is_empty() {
+                        let tag = self.take_tag();
+                        for g in self.scratch2.iter_mut() {
+                            g.tag = Some(if g.label.is_some_and(|l| l.as_str() == EXHALE_LABEL) { tag + 1.0 } else { tag });
+                        }
+                        e.schedule(&self.scratch2, start, false);
+                        self.tails.push(tag);
+                        if self.tails.len() > MAX_TAILS {
+                            self.tails.remove(0);
+                        }
+                        self.exhales_live = true;
+                    }
+                }
+            }
+        }
         // earlier codas may finish, but their breath-out must not open the folds on this onset
         if self.exhales_live {
             for i in 0..self.tails.len() {
@@ -232,6 +283,8 @@ impl Singer {
         Self::release_after(e, s.tag, self.delay);
         Self::release_after(e, s.tag + 1.0, self.delay);
         self.sung = None;
+        // with a lookahead the ending is still ahead: a next note may need to end it sooner
+        self.ending = (self.delay > 0.0).then(|| Ending { syl: s.syl, midi, note_tag: s.tag, tail_tag: None, at: e.clock() + self.delay });
         // a melisma comes next: this vowel carries on there, and the coda waits for the chain's end
         if self.syllables.get(self.cursor).is_some_and(|n| n.melisma) {
             return;
@@ -246,6 +299,9 @@ impl Singer {
             g.tag = Some(if g.label.is_some_and(|l| l.as_str() == EXHALE_LABEL) { tag + 1.0 } else { tag });
         }
         e.schedule(&self.scratch, self.delay + LEAD, false);
+        if let Some(end) = self.ending.as_mut() {
+            end.tail_tag = Some(tag);
+        }
         self.tails.push(tag);
         if self.tails.len() > MAX_TAILS {
             self.tails.remove(0); // long finished by now
@@ -255,6 +311,7 @@ impl Singer {
 
     /// Stop everything sung (transport stop, all-notes-off, reset). The cursor stays.
     pub fn stop_all(&mut self, e: &mut Engine) {
+        self.ending = None;
         if let Some(s) = self.sounding.take() {
             e.release(s.tag);
             e.release(s.tag + 1.0);
