@@ -266,6 +266,56 @@ pub struct HumanVoice {
     pub max_penetration: f64,
     /// pitch bend (ratio), on top of whatever sets the pitch
     pub bend: f64,
+    /// MPC port (alias-exp): optional output filters after the DC blocker, before the limiter
+    /// (a notch, then up to two low-pass sections); `post_n` of them run
+    post: [Biquad; 3],
+    post_n: usize,
+}
+
+/// A direct-form-I biquad (RBJ cookbook coefficients).
+#[derive(Clone, Copy, Debug, Default)]
+struct Biquad {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    x1: f64,
+    x2: f64,
+    y1: f64,
+    y2: f64,
+}
+
+impl Biquad {
+    fn lowpass(fs: f64, hz: f64, q: f64) -> Biquad {
+        let w = 2.0 * PI * hz / fs;
+        let (c, sn) = (crate::math::cos(w), crate::math::sin(w));
+        let al = sn / (2.0 * q);
+        let a0 = 1.0 + al;
+        Biquad { b0: (1.0 - c) / 2.0 / a0, b1: (1.0 - c) / a0, b2: (1.0 - c) / 2.0 / a0, a1: -2.0 * c / a0, a2: (1.0 - al) / a0, ..Default::default() }
+    }
+    fn notch(fs: f64, hz: f64, bw_hz: f64) -> Biquad {
+        let w = 2.0 * PI * hz / fs;
+        let (c, sn) = (crate::math::cos(w), crate::math::sin(w));
+        let q = hz / bw_hz;
+        let al = sn / (2.0 * q);
+        let a0 = 1.0 + al;
+        Biquad { b0: 1.0 / a0, b1: -2.0 * c / a0, b2: 1.0 / a0, a1: -2.0 * c / a0, a2: (1.0 - al) / a0, ..Default::default() }
+    }
+    #[inline]
+    fn run(&mut self, x: f64) -> f64 {
+        let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2 - self.a1 * self.y1 - self.a2 * self.y2;
+        self.x2 = self.x1;
+        self.x1 = x;
+        self.y2 = self.y1;
+        self.y1 = y;
+        y
+    }
+    fn flush(&mut self) {
+        for v in [&mut self.x1, &mut self.x2, &mut self.y1, &mut self.y2] {
+            crate::airway::network::tiny(v);
+        }
+    }
 }
 
 /// How many times the airway is oversampled at this output rate: the smallest factor that puts
@@ -342,6 +392,8 @@ impl HumanVoice {
             lim_release: exp(-1.0 / (0.2 * fs_out)),
             max_penetration: 0.1,
             bend: 1.0,
+            post: [Biquad::default(); 3],
+            post_n: 0,
         };
         let x = v.artic.x;
         v.airway.apply(&x, 0.0);
@@ -414,6 +466,27 @@ impl HumanVoice {
     /// port: false saves that second geometry pass, the correction applying one geometry step later).
     pub fn set_contact_reapply(&mut self, on: bool) {
         self.contact_reapply = on;
+    }
+
+    /// MPC port (alias-exp): output filters at the output rate. `notch_hz` > 0 puts a notch there
+    /// (`notch_bw` Hz wide; fs_out/4 takes out the line geometry updates every 4 samples make at 1x),
+    /// `lp_hz` > 0 a Butterworth low-pass of `lp_order` 2 or 4. All zero = none (the default).
+    pub fn set_output_filters(&mut self, notch_hz: f64, notch_bw: f64, lp_hz: f64, lp_order: usize) {
+        self.post_n = 0;
+        if notch_hz > 0.0 {
+            self.post[self.post_n] = Biquad::notch(self.fs_out, notch_hz, notch_bw);
+            self.post_n += 1;
+        }
+        if lp_hz > 0.0 {
+            if lp_order >= 4 {
+                self.post[self.post_n] = Biquad::lowpass(self.fs_out, lp_hz, 0.5412);
+                self.post[self.post_n + 1] = Biquad::lowpass(self.fs_out, lp_hz, 1.3066);
+                self.post_n += 2;
+            } else {
+                self.post[self.post_n] = Biquad::lowpass(self.fs_out, lp_hz, core::f64::consts::FRAC_1_SQRT_2);
+                self.post_n += 1;
+            }
+        }
     }
 
     pub fn set_anat_every(&mut self, n: usize) {
@@ -513,6 +586,9 @@ impl HumanVoice {
                     self.dc_x = v;
                     self.dc_y = hp;
                     v = hp;
+                    for b in self.post[..self.post_n].iter_mut() {
+                        v = b.run(v);
+                    }
                     // output limiter: a peak envelope held for longer than a glottal period, so a loud
                     // sung vowel is turned down by a steady gain instead of being squared off; only a
                     // rising level touches the soft clip
@@ -665,6 +741,9 @@ impl HumanVoice {
         crate::airway::network::tiny(&mut self.dc_x);
         crate::airway::network::tiny(&mut self.dc_y);
         crate::airway::network::tiny(&mut self.lim_env);
+        for b in self.post[..self.post_n].iter_mut() {
+            b.flush();
+        }
         crate::airway::network::tiny(&mut self.lung_flow);
         self.p_lung = self.source.pressure * CM_H2O * self.gate;
         if self.p_lung == 0.0 {
