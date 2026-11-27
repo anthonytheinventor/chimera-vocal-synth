@@ -62,6 +62,11 @@ pub struct Singer {
     pub body: BodyMix,
     /// vibrato depth on held vowels (cents)
     pub vibrato: f64,
+    /// Lookahead (s; 0 = off, live playing): each note's vowel starts exactly this long after its
+    /// note, its consonants as far ahead of that as they need, and its release, coda and pitch
+    /// moves this long after theirs. A host told of the delay (latency) puts the vowels on the
+    /// beat. Notes whose consonants need longer than this land their vowel late by the rest.
+    pub delay: f64,
 }
 
 impl Default for Singer {
@@ -84,6 +89,7 @@ impl Singer {
             scratch: Vec::with_capacity(SCRATCH),
             body: BodyMix::MALE,
             vibrato: 35.0,
+            delay: 0.0,
         }
     }
 
@@ -124,6 +130,16 @@ impl Singer {
         self.cursor = i.min(self.syllables.len() - 1);
     }
 
+    /// Release a tag now, or `after` seconds from now (the lookahead).
+    fn release_after(e: &mut Engine, tag: f64, after: f64) {
+        if after > 0.0 {
+            let t = e.clock() + after;
+            e.release_at(tag, t);
+        } else {
+            e.release(tag);
+        }
+    }
+
     fn take_tag(&mut self) -> f64 {
         let t = self.next_tag;
         self.next_tag += 2.0;
@@ -137,40 +153,50 @@ impl Singer {
 
     fn start_note(&mut self, e: &mut Engine, syl: LiveSyllable, midi: u8, velocity: f64) {
         let tag = self.take_tag();
-        // earlier codas may finish, but their breath-out must not open the folds on this onset
-        if self.exhales_live {
-            for t in &self.tails {
-                e.release(t + 1.0);
-            }
-        }
-        self.exhales_live = false;
         let from = self.sounding.take();
-        if let Some(f) = &from {
-            e.release(f.tag);
-            e.release(f.tag + 1.0);
-        }
         self.scratch.clear();
         let o = LiveNoteOn { body: self.body, vibrato: self.vibrato, tag, legato_from: from.map(|f| (f.syl, f.midi as f64)) };
         plan_note_on_into(&syl, midi as f64, &o, &mut self.scratch);
+        // with a lookahead, the note starts so its vowel (where the last gesture, the vibrato,
+        // begins) lands `delay` after now; the previous note lets go as this one starts
+        let start = if self.delay > 0.0 {
+            let vowel = self.scratch.last().map_or(0.0, |g| g.t0);
+            (self.delay - vowel).max(LEAD)
+        } else {
+            LEAD
+        };
+        let after = start - LEAD;
+        // earlier codas may finish, but their breath-out must not open the folds on this onset
+        if self.exhales_live {
+            for i in 0..self.tails.len() {
+                Self::release_after(e, self.tails[i] + 1.0, after);
+            }
+        }
+        self.exhales_live = false;
+        if let Some(f) = &from {
+            Self::release_after(e, f.tag, after);
+            Self::release_after(e, f.tag + 1.0, after);
+        }
         let breath = breath_for(velocity);
         for g in self.scratch.iter_mut() {
             if let Some(b) = g.targets.get(ControlKey::BREATH) {
                 g.targets.set(ControlKey::BREATH, b * breath);
             }
         }
-        e.schedule(&self.scratch, LEAD, false);
+        e.schedule(&self.scratch, start, false);
         self.sounding = Some(Sounding { midi, syl, tag });
     }
 
     /// The held vowel moves to a new pitch (melisma, or back to a key still down).
     fn glide(&mut self, e: &mut Engine, midi: u8) {
+        let delay = self.delay;
         let Some(s) = self.sounding.as_mut() else { return };
-        e.release(s.tag + 1.0);
+        Self::release_after(e, s.tag + 1.0, delay);
         s.midi = midi;
         let tag = s.tag;
         self.scratch.clear();
         plan_melisma_into(midi as f64, &MelismaOptions { vibrato: self.vibrato, tag }, &mut self.scratch);
-        e.schedule(&self.scratch, LEAD, false);
+        e.schedule(&self.scratch, delay + LEAD, false);
     }
 
     /// A key went down. `velocity` in MIDI units (0–127).
@@ -204,8 +230,8 @@ impl Singer {
             return;
         }
         self.sounding = None;
-        e.release(s.tag);
-        e.release(s.tag + 1.0);
+        Self::release_after(e, s.tag, self.delay);
+        Self::release_after(e, s.tag + 1.0, self.delay);
         self.sung = None;
         // a melisma comes next: this vowel carries on there, and the coda waits for the chain's end
         if self.syllables.get(self.cursor).is_some_and(|n| n.melisma) {
@@ -220,7 +246,7 @@ impl Singer {
         for g in self.scratch.iter_mut() {
             g.tag = Some(if g.label.is_some_and(|l| l.as_str() == EXHALE_LABEL) { tag + 1.0 } else { tag });
         }
-        e.schedule(&self.scratch, LEAD, false);
+        e.schedule(&self.scratch, self.delay + LEAD, false);
         self.tails.push(tag);
         if self.tails.len() > MAX_TAILS {
             self.tails.remove(0); // long finished by now
