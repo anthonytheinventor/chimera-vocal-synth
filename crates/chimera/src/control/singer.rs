@@ -130,6 +130,15 @@ impl Singer {
         !self.keys.is_empty()
     }
 
+    /// The voice clock moved by `delta` (s): a new voice took over and its clock started elsewhere
+    /// (MPC port: a body change keeps the notes sounding, their gestures carried across). The
+    /// ending still to come is moved with it.
+    pub fn rebase(&mut self, delta: f64) {
+        if let Some(end) = self.ending.as_mut() {
+            end.at += delta;
+        }
+    }
+
     /// New lyrics from [`syllables_from`]: the cursor goes back to the first syllable, a note
     /// still sounding keeps its own coda. Returns the old lyrics, for the caller to free
     /// somewhere it may. An empty `Vec` is ignored and handed back.
