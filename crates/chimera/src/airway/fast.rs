@@ -136,6 +136,12 @@ pub(super) struct Fast {
     d_ws: Vec<f32>,
     /// per radiator: the glides of rad_a, rad_bi, rad_h, rad_g
     d_rad: Vec<[f64; 4]>,
+    /// glide sub-step (samples): the glides advance every `gsub` samples, the full geometry every
+    /// `geo_every`; the held values step at fs / gsub (above the output band at 2x with 4)
+    gsub: usize,
+    /// which glides run (bits: 1 bq+L, 2 kinetic, 4 T/C, 8 spill, 16 wall surface, 32 radiators,
+    /// 64 joints, 128 energy-safe rescale at each sub-step)
+    gmask: u32,
 }
 
 /// A branch of the scalar pass (a port or a series joint between tubes) with its constants,
@@ -168,6 +174,9 @@ struct Sb {
     lprev: f64,
     /// os2-research (lean, glides): a joint's l, r, kf, kb per sample
     d: [f64; 4],
+    /// os2-research: l/T + r and 1/l with the coefficients (exact: the same expressions, once)
+    bq: f64,
+    il: f64,
 }
 
 /// Constants of one geometry update.
@@ -341,8 +350,16 @@ impl AirwayNetwork {
 
     /// os2-research: with the lean step, the geometry's coefficients glide between updates.
     pub fn set_fast_interp(&mut self, on: bool) {
+        self.set_fast_glides(on, 1, 0xff);
+    }
+
+    /// os2-research: glides every `sub` samples (`geo_every` a multiple of it), `mask` as
+    /// `Fast::gmask`.
+    pub fn set_fast_glides(&mut self, on: bool, sub: usize, mask: u32) {
         if let Some(f) = self.fast.as_mut() {
             f.interp = on;
+            f.gsub = sub.max(1);
+            f.gmask = mask;
             for v in [&mut f.d_bq, &mut f.d_bl, &mut f.d_tc, &mut f.d_sp, &mut f.d_kf, &mut f.d_kb, &mut f.d_ws] {
                 v.fill(0.0);
             }
@@ -441,7 +458,7 @@ impl AirwayNetwork {
             t: self.t as f32,
             inv_rc2: (1.0 / RHO_C2) as f32,
             symmetric: self.symmetric_kinetic,
-            energy_safe: self.energy_safe && !(f.lean && f.interp && !GLIDE_ES),
+            energy_safe: self.energy_safe && !(f.lean && f.interp),
         };
         let glide = f.lean && f.interp;
         if glide {
@@ -492,45 +509,9 @@ impl AirwayNetwork {
                 }
             }
         }
+        let steps = (self.geo_every / f.gsub.max(1)).max(1) as f32;
         if glide {
-            // from the old value to the new over the window: the slope, and the old value as the
-            // start (the step adds one slope before each sample, so the last sample uses the new
-            // value). A link that opens or closes, or a node that changes pass, jumps as before.
-            let ig = 1.0 / k.gf;
-            for i in 0..f.np {
-                let (ob, nb, ol, nl) = (f.d_bq[i], f.lbq[i], f.d_bl[i], f.lbl[i]);
-                if ol != 0.0 && nl != 0.0 {
-                    f.d_bq[i] = (nb - ob) * ig;
-                    f.lbq[i] = ob;
-                    f.d_bl[i] = (nl - ol) * ig;
-                    f.lbl[i] = ol;
-                    f.d_kf[i] = (f.lkf[i] - f.d_kf[i]) * ig;
-                    f.lkf[i] -= f.d_kf[i] * k.gf;
-                    f.d_kb[i] = (f.lkb[i] - f.d_kb[i]) * ig;
-                    f.lkb[i] -= f.d_kb[i] * k.gf;
-                } else {
-                    f.d_bq[i] = 0.0;
-                    f.d_bl[i] = 0.0;
-                    f.d_kf[i] = 0.0;
-                    f.d_kb[i] = 0.0;
-                }
-                if GLIDE_WS {
-                    f.d_ws[i] = (f.ws[i] - f.d_ws[i]) * ig;
-                    f.ws[i] -= f.d_ws[i] * k.gf;
-                } else {
-                    f.d_ws[i] = 0.0;
-                }
-                let (ot, nt) = (f.d_tc[i], f.tcs[i]);
-                if ot != 0.0 && nt != 0.0 {
-                    f.d_tc[i] = (nt - ot) * ig;
-                    f.tcs[i] = ot;
-                } else {
-                    f.d_tc[i] = 0.0;
-                }
-                let (os, ns) = (f.d_sp[i], f.spill[i]);
-                f.d_sp[i] = (ns - os) * ig;
-                f.spill[i] = os;
-            }
+            f.glide_setup(steps, self.energy_safe && f.gmask & 128 != 0);
         }
         // series joints between tubes: the f64 step's formulas on the new geometry; the ports'
         // cached coefficients depend on the geometry too
@@ -573,17 +554,18 @@ impl AirwayNetwork {
             }
             sb.kf = kf;
             sb.kb = kb;
-            if glide && was_open {
-                let ig = 1.0 / gf;
+            if glide && was_open && f.gmask & 64 != 0 {
+                let ig = 1.0 / steps as f64;
                 let new = [sb.l, sb.r, sb.kf, sb.kb];
                 for q in 0..4 {
                     sb.d[q] = (new[q] - old[q]) * ig;
                 }
-                sb.l = old[0];
-                sb.r = old[1];
-                sb.kf = old[2];
-                sb.kb = old[3];
+                sb.l = old[0] + sb.d[0];
+                sb.r = old[1] + sb.d[1];
+                sb.kf = old[2] + sb.d[2];
+                sb.kb = old[3] + sb.d[3];
             }
+            sb.bq = sb.l * self.inv_t + sb.r;
         }
         // junctions: Σ 1/L of the open series branches (the ports add theirs every sample)
         for v in f.glsum.iter_mut() {
@@ -642,16 +624,16 @@ impl AirwayNetwork {
                 let (h, g) = (f.rad_h[r], f.rad_g[r]);
                 f.rad_a[r] = c * self.inv_t - 0.5 * h - g;
                 f.rad_bi[r] = 1.0 / (c * self.inv_t + 0.5 * h + g);
-                if glide && old[1] != 0.0 {
-                    let ig = 1.0 / gf;
+                if glide && old[1] != 0.0 && f.gmask & 32 != 0 {
+                    let ig = 1.0 / steps as f64;
                     let new = [f.rad_a[r], f.rad_bi[r], f.rad_h[r], f.rad_g[r]];
                     for q in 0..4 {
                         f.d_rad[r][q] = (new[q] - old[q]) * ig;
                     }
-                    f.rad_a[r] = old[0];
-                    f.rad_bi[r] = old[1];
-                    f.rad_h[r] = old[2];
-                    f.rad_g[r] = old[3];
+                    f.rad_a[r] = old[0] + f.d_rad[r][0];
+                    f.rad_bi[r] = old[1] + f.d_rad[r][1];
+                    f.rad_h[r] = old[2] + f.d_rad[r][2];
+                    f.rad_g[r] = old[3] + f.d_rad[r][3];
                 } else {
                     f.d_rad[r] = [0.0; 4];
                 }
@@ -660,7 +642,14 @@ impl AirwayNetwork {
                 // energy-safe radiation inertance: constant until the next update, so the f64
                 // step's per-sample test can only pass on this first sample
                 let lp = self.rad_l_prev[r];
-                if lp > 0.0 && lr > lp {
+                if glide && f.gmask & 32 != 0 && f.d_rad[r][1] != 0.0 {
+                    // gliding: the rescale follows the glide (h = T/2L), one sub-step at a time;
+                    // here the first step's (old + one step against the old)
+                    let (h1, h0) = (f.rad_h[r], f.rad_h[r] - f.d_rad[r][2]);
+                    if h1 < h0 && h0 > 0.0 {
+                        self.rad_ul[r] *= h1 / h0;
+                    }
+                } else if lp > 0.0 && lr > lp {
                     self.rad_ul[r] *= lp / lr;
                 }
                 self.rad_l_prev[r] = lr;
@@ -673,6 +662,29 @@ impl AirwayNetwork {
         let mut f = self.fast.take().expect("fast step");
         if self.geo_phase == 0 {
             self.fast_geometry(&mut f);
+        } else if f.lean && f.interp && self.geo_phase % f.gsub == 0 {
+            f.glide_step(self.energy_safe && f.gmask & 128 != 0);
+            for sb in f.sb.iter_mut() {
+                if !sb.port && sb.open {
+                    sb.l += sb.d[0];
+                    sb.r += sb.d[1];
+                    sb.kf += sb.d[2];
+                    sb.kb += sb.d[3];
+                    sb.bq = sb.l * self.inv_t + sb.r;
+                }
+            }
+            for r in 0..f.rad_a.len() {
+                let d = f.d_rad[r];
+                f.rad_a[r] += d[0];
+                f.rad_bi[r] += d[1];
+                let h0 = f.rad_h[r];
+                f.rad_h[r] += d[2];
+                f.rad_g[r] += d[3];
+                if d[2] < 0.0 && h0 > 0.0 {
+                    // the inertance grows: the energy-safe rescale of its flow, per sub-step
+                    self.rad_ul[r] *= f.rad_h[r] / h0;
+                }
+            }
         }
         self.geo_phase += 1;
         if self.geo_phase >= self.geo_every {
@@ -845,17 +857,14 @@ impl AirwayNetwork {
                     s.kf = kf;
                     s.kb = kb;
                     s.ap = ap;
+                    s.bq = s.l * inv_t + s.r;
+                    s.il = 1.0 / s.l;
                 }
             } else if !s.open {
                 s.u = 0.0;
                 s.mom = 0.0;
                 self.u[j] = 0.0;
                 continue;
-            } else if f.lean && f.interp {
-                s.l += s.d[0];
-                s.r += s.d[1];
-                s.kf += s.d[2];
-                s.kb += s.d[3];
             }
             let (l, r, kf, kb) = (s.l, s.r, s.kf, s.kb);
             let m0 = if energy_safe && l < s.lprev { l * s.u } else { s.mom };
@@ -863,7 +872,8 @@ impl AirwayNetwork {
             // SAFETY: a branch's ends are nodes (finalize checks it) and the node arrays hold n + 4
             let (pa, pb) = unsafe { (*f.p.get_unchecked(a) as f64, *f.p.get_unchecked(b) as f64) };
             let c = pa - pb + self.psrc[j] + m0 * inv_t;
-            let bq = l * inv_t + r;
+            let bq = s.bq;
+            debug_assert!(bq == l * inv_t + r);
             let u = if lin_kin {
                 let up = s.u;
                 let k = if c >= 0.0 { kf } else { kb };
@@ -886,7 +896,7 @@ impl AirwayNetwork {
                 *tgt.get_unchecked_mut(b) += u as f32;
             }
             if s.port && s.junction {
-                let il = 1.0 / l;
+                let il = s.il;
                 self.inv_lsum[a] += il;
                 self.inv_lsum[b] += il;
             }
@@ -944,13 +954,6 @@ impl AirwayNetwork {
                 f.p[k] = (f.p[k] as f64 + tc * f.fs[k] as f64) as f32;
             } else {
                 let r = r as usize;
-                if f.lean && f.interp {
-                    let d = f.d_rad[r];
-                    f.rad_a[r] += d[0];
-                    f.rad_bi[r] += d[1];
-                    f.rad_h[r] += d[2];
-                    f.rad_g[r] += d[3];
-                }
                 let (h, g) = (f.rad_h[r], f.rad_g[r]);
                 let p_old = f.p[k] as f64;
                 let ul_prev = self.rad_ul[r];
@@ -1098,17 +1101,7 @@ impl Fast {
     fn fused(&mut self, inv_t: f32, t: f32, vc: f32) -> f32 {
         let mut acc = 0.0f32;
         let mut uprev = 0.0f32; // lub[0]
-        let glide = self.interp;
         for i in 0..self.np {
-            if glide {
-                self.lbq[i] += self.d_bq[i];
-                self.lbl[i] += self.d_bl[i];
-                self.tcs[i] += self.d_tc[i];
-                self.spill[i] += self.d_sp[i];
-                self.lkf[i] += self.d_kf[i];
-                self.lkb[i] += self.d_kb[i];
-                self.ws[i] += self.d_ws[i];
-            }
             let mut fsum = self.sfs[i];
             self.sfs[i] = 0.0;
             if vc >= 0.0 {
@@ -1137,13 +1130,56 @@ impl Fast {
         }
         acc
     }
+
+    /// os2-research: after a geometry update, each glided coefficient's step toward the new value
+    /// (`steps` sub-steps to reach it) and its first value (one step from the old). The old values
+    /// are the d_* arrays (copied before the update). A link that opens or closes and a node that
+    /// changes pass jump to the new value.
+    fn glide_setup(&mut self, steps: f32, es: bool) {
+        let ig = 1.0 / steps;
+        let m = self.gmask;
+        for i in 0..self.np {
+            let (ol, nl) = (self.d_bl[i], self.lbl[i]);
+            let link = ol != 0.0 && nl != 0.0;
+            let lin = |d: &mut f32, v: &mut f32, on: bool| {
+                if on {
+                    *d = (*v - *d) * ig;
+                    *v += *d - *d * steps;
+                } else {
+                    *d = 0.0;
+                }
+            };
+            lin(&mut self.d_bq[i], &mut self.lbq[i], link && m & 1 != 0);
+            lin(&mut self.d_bl[i], &mut self.lbl[i], link && m & 1 != 0);
+            lin(&mut self.d_kf[i], &mut self.lkf[i], link && m & 2 != 0);
+            lin(&mut self.d_kb[i], &mut self.lkb[i], link && m & 2 != 0);
+            let (ot, nt) = (self.d_tc[i], self.tcs[i]);
+            lin(&mut self.d_tc[i], &mut self.tcs[i], ot != 0.0 && nt != 0.0 && m & 4 != 0);
+            lin(&mut self.d_sp[i], &mut self.spill[i], m & 8 != 0);
+            lin(&mut self.d_ws[i], &mut self.ws[i], m & 16 != 0);
+            if es && self.d_bl[i] < 0.0 {
+                self.lmom[i] = self.lbl[i] * self.lub[i + 1];
+            }
+        }
+    }
+
+    /// os2-research: one glide sub-step; `es`: an inertance that shrinks takes its momentum from
+    /// the flow (the energy-safe rescale the geometry update does)
+    fn glide_step(&mut self, es: bool) {
+        for i in 0..self.np {
+            self.lbq[i] += self.d_bq[i];
+            self.lbl[i] += self.d_bl[i];
+            self.lkf[i] += self.d_kf[i];
+            self.lkb[i] += self.d_kb[i];
+            self.tcs[i] += self.d_tc[i];
+            self.spill[i] += self.d_sp[i];
+            self.ws[i] += self.d_ws[i];
+            if es && self.d_bl[i] < 0.0 {
+                self.lmom[i] = self.lbl[i] * self.lub[i + 1];
+            }
+        }
+    }
 }
-
-/// os2-research: with glides, keep the links' energy-safe momentum rescale at each geometry update
-const GLIDE_ES: bool = false;
-
-/// os2-research: the walls' surface glides too
-const GLIDE_WS: bool = true;
 
 /// os2-research: the lean links' divide with two Newton steps (false: one)
 #[cfg(all(target_arch = "arm", feature = "neon"))]
@@ -1337,6 +1373,92 @@ impl Fast {
         }
     }
 
+    fn glide_setup(&mut self, steps: f32, es: bool) {
+        use core::arch::arm::*;
+        unsafe {
+            let ig = vdupq_n_f32(1.0 / steps);
+            let sm1 = vdupq_n_f32(steps - 1.0);
+            let z = vdupq_n_f32(0.0);
+            let m = self.gmask;
+            let all = vdupq_n_u32(u32::MAX);
+            let none = vdupq_n_u32(0);
+            let (b1, b2, b4, b8, b16) = (
+                if m & 1 != 0 { all } else { none },
+                if m & 2 != 0 { all } else { none },
+                if m & 4 != 0 { all } else { none },
+                if m & 8 != 0 { all } else { none },
+                if m & 16 != 0 { all } else { none },
+            );
+            // d = (new - old)/steps; v = new - (steps - 1)·d (one step past the old); off: d = 0, v = new
+            macro_rules! lin {
+                ($d:expr, $v:expr, $on:expr, $i:expr) => {{
+                    let dp = $d.add($i);
+                    let vp = $v.add($i);
+                    let nv = vld1q_f32(vp);
+                    let d = vbslq_f32($on, vmulq_f32(vsubq_f32(nv, vld1q_f32(dp)), ig), z);
+                    vst1q_f32(dp, d);
+                    vst1q_f32(vp, vmlsq_f32(nv, d, sm1));
+                    d
+                }};
+            }
+            let (dbq, dbl, dkf, dkb, dtc, dsp, dws) = (self.d_bq.as_mut_ptr(), self.d_bl.as_mut_ptr(), self.d_kf.as_mut_ptr(), self.d_kb.as_mut_ptr(), self.d_tc.as_mut_ptr(), self.d_sp.as_mut_ptr(), self.d_ws.as_mut_ptr());
+            let (bq, bl, kf, kb, tc, sp, ws) = (self.lbq.as_mut_ptr(), self.lbl.as_mut_ptr(), self.lkf.as_mut_ptr(), self.lkb.as_mut_ptr(), self.tcs.as_mut_ptr(), self.spill.as_mut_ptr(), self.ws.as_mut_ptr());
+            let (lm, ub) = (self.lmom.as_mut_ptr(), self.lub.as_ptr());
+            for i in (0..self.np).step_by(4) {
+                let link = vandq_u32(vmvnq_u32(vceqq_f32(vld1q_f32(dbl.add(i)), z)), vmvnq_u32(vceqq_f32(vld1q_f32(bl.add(i)), z)));
+                let node = vandq_u32(vmvnq_u32(vceqq_f32(vld1q_f32(dtc.add(i)), z)), vmvnq_u32(vceqq_f32(vld1q_f32(tc.add(i)), z)));
+                lin!(dbq, bq, vandq_u32(link, b1), i);
+                let dl = lin!(dbl, bl, vandq_u32(link, b1), i);
+                lin!(dkf, kf, vandq_u32(link, b2), i);
+                lin!(dkb, kb, vandq_u32(link, b2), i);
+                lin!(dtc, tc, vandq_u32(node, b4), i);
+                lin!(dsp, sp, b8, i);
+                lin!(dws, ws, b16, i);
+                if es {
+                    let shrink = vcltq_f32(dl, z);
+                    let mv = vmulq_f32(vld1q_f32(bl.add(i)), vld1q_f32(ub.add(i + 1)));
+                    vst1q_f32(lm.add(i), vbslq_f32(shrink, mv, vld1q_f32(lm.add(i))));
+                }
+            }
+        }
+    }
+
+    fn glide_step(&mut self, es: bool) {
+        use core::arch::arm::*;
+        unsafe {
+            let z = vdupq_n_f32(0.0);
+            let m = self.gmask;
+            let (dbq, dbl, dkf, dkb, dtc, dsp, dws) = (self.d_bq.as_ptr(), self.d_bl.as_ptr(), self.d_kf.as_ptr(), self.d_kb.as_ptr(), self.d_tc.as_ptr(), self.d_sp.as_ptr(), self.d_ws.as_ptr());
+            let (bq, bl, kf, kb, tc, sp, ws) = (self.lbq.as_mut_ptr(), self.lbl.as_mut_ptr(), self.lkf.as_mut_ptr(), self.lkb.as_mut_ptr(), self.tcs.as_mut_ptr(), self.spill.as_mut_ptr(), self.ws.as_mut_ptr());
+            let (lm, ub) = (self.lmom.as_mut_ptr(), self.lub.as_ptr());
+            for i in (0..self.np).step_by(4) {
+                if m & 1 != 0 {
+                    vst1q_f32(bq.add(i), vaddq_f32(vld1q_f32(bq.add(i)), vld1q_f32(dbq.add(i))));
+                    let dl = vld1q_f32(dbl.add(i));
+                    let l = vaddq_f32(vld1q_f32(bl.add(i)), dl);
+                    vst1q_f32(bl.add(i), l);
+                    if es {
+                        let mv = vmulq_f32(l, vld1q_f32(ub.add(i + 1)));
+                        vst1q_f32(lm.add(i), vbslq_f32(vcltq_f32(dl, z), mv, vld1q_f32(lm.add(i))));
+                    }
+                }
+                if m & 2 != 0 {
+                    vst1q_f32(kf.add(i), vaddq_f32(vld1q_f32(kf.add(i)), vld1q_f32(dkf.add(i))));
+                    vst1q_f32(kb.add(i), vaddq_f32(vld1q_f32(kb.add(i)), vld1q_f32(dkb.add(i))));
+                }
+                if m & 4 != 0 {
+                    vst1q_f32(tc.add(i), vaddq_f32(vld1q_f32(tc.add(i)), vld1q_f32(dtc.add(i))));
+                }
+                if m & 8 != 0 {
+                    vst1q_f32(sp.add(i), vaddq_f32(vld1q_f32(sp.add(i)), vld1q_f32(dsp.add(i))));
+                }
+                if m & 16 != 0 {
+                    vst1q_f32(ws.add(i), vaddq_f32(vld1q_f32(ws.add(i)), vld1q_f32(dws.add(i))));
+                }
+            }
+        }
+    }
+
     /// See the scalar version. Group i's node update lands after its link read p[i + 4] (the next
     /// group's first node, not updated yet), so one pass keeps the step's order.
     fn fused(&mut self, inv_t: f32, t: f32, vc: f32) -> f32 {
@@ -1354,22 +1476,7 @@ impl Fast {
             let (wn, wk, wi, ws, wr) = (self.wn.as_ptr(), self.wk.as_ptr(), self.winv.as_ptr(), self.ws.as_ptr(), self.wrad.as_ptr());
             let mut acc = zero;
             let mut uprev = zero; // lane 3 is lub[i] for the next group; lub[0] = 0
-            let glide = self.interp;
-            let (dbq, dbl, dtc, dsp) = (self.d_bq.as_ptr(), self.d_bl.as_ptr(), self.d_tc.as_ptr(), self.d_sp.as_ptr());
-            let (bqm, blm, tcm, spm) = (self.lbq.as_mut_ptr(), self.lbl.as_mut_ptr(), self.tcs.as_mut_ptr(), self.spill.as_mut_ptr());
             for i in (0..self.np).step_by(4) {
-                if glide {
-                    vst1q_f32(bqm.add(i), vaddq_f32(vld1q_f32(bqm.add(i)), vld1q_f32(dbq.add(i))));
-                    vst1q_f32(blm.add(i), vaddq_f32(vld1q_f32(blm.add(i)), vld1q_f32(dbl.add(i))));
-                    vst1q_f32(tcm.add(i), vaddq_f32(vld1q_f32(tcm.add(i)), vld1q_f32(dtc.add(i))));
-                    vst1q_f32(spm.add(i), vaddq_f32(vld1q_f32(spm.add(i)), vld1q_f32(dsp.add(i))));
-                    let (kfm, kbm, wsm) = (self.lkf.as_mut_ptr(), self.lkb.as_mut_ptr(), self.ws.as_mut_ptr());
-                    vst1q_f32(kfm.add(i), vaddq_f32(vld1q_f32(kfm.add(i)), vld1q_f32(self.d_kf.as_ptr().add(i))));
-                    vst1q_f32(kbm.add(i), vaddq_f32(vld1q_f32(kbm.add(i)), vld1q_f32(self.d_kb.as_ptr().add(i))));
-                    if GLIDE_WS {
-                        vst1q_f32(wsm.add(i), vaddq_f32(vld1q_f32(wsm.add(i)), vld1q_f32(self.d_ws.as_ptr().add(i))));
-                    }
-                }
                 let mut fsum = vld1q_f32(sfs.add(i));
                 vst1q_f32(sfs.add(i), zero);
                 if vol {
