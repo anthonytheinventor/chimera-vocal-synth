@@ -322,6 +322,23 @@ impl Biquad {
         let g = (1.0 + r) * (1.0 + r) / 4.0;
         Biquad { b0: g, b1: 2.0 * g, b2: g, a1: 2.0 * r, a2: r * r, ..Default::default() }
     }
+    /// RBJ high shelf: `db` above `hz`, shelf slope `s` (1 = the steepest without overshoot).
+    fn high_shelf(fs: f64, hz: f64, s: f64, db: f64) -> Biquad {
+        let a = crate::math::pow(10.0, db / 40.0);
+        let w = 2.0 * PI * hz / fs;
+        let (c, sn) = (crate::math::cos(w), crate::math::sin(w));
+        let al = sn / 2.0 * crate::math::sqrt((a + 1.0 / a) * (1.0 / s - 1.0) + 2.0);
+        let sa = 2.0 * crate::math::sqrt(a) * al;
+        let a0 = (a + 1.0) - (a - 1.0) * c + sa;
+        Biquad {
+            b0: a * ((a + 1.0) + (a - 1.0) * c + sa) / a0,
+            b1: -2.0 * a * ((a - 1.0) + (a + 1.0) * c) / a0,
+            b2: a * ((a + 1.0) + (a - 1.0) * c - sa) / a0,
+            a1: 2.0 * ((a - 1.0) - (a + 1.0) * c) / a0,
+            a2: ((a + 1.0) - (a - 1.0) * c - sa) / a0,
+            ..Default::default()
+        }
+    }
     #[inline]
     fn run(&mut self, x: f64) -> f64 {
         let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2 - self.a1 * self.y1 - self.a2 * self.y2;
@@ -525,6 +542,15 @@ impl HumanVoice {
     pub fn add_output_nyquist_zero(&mut self, r: f64) {
         if self.post_n < self.post.len() {
             self.post[self.post_n] = Biquad::nyquist_zero(r);
+            self.post_n += 1;
+        }
+    }
+
+    /// MPC port (air study): after `set_output_filters`, a high shelf (`db` above `hz`, slope `s`):
+    /// at 1x the airway loses the top octave the oversampled one keeps.
+    pub fn add_output_shelf(&mut self, hz: f64, s: f64, db: f64) {
+        if self.post_n < self.post.len() {
+            self.post[self.post_n] = Biquad::high_shelf(self.fs_out, hz, s, db);
             self.post_n += 1;
         }
     }
