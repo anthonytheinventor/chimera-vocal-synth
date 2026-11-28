@@ -276,6 +276,9 @@ pub struct HumanVoice {
     /// `post_n` of them run
     post: [Biquad; 5],
     post_n: usize,
+    /// os2-research: the glottal scope and the pressure RMS for the UI (default on; off changes
+    /// no output sample)
+    telemetry: bool,
 }
 
 /// A direct-form-I biquad (RBJ cookbook coefficients).
@@ -373,9 +376,14 @@ impl HumanVoice {
     /// [`HumanVoice::new`] on an airway with the shortest trachea and nasal sections given (see
     /// [`HumanAirway::with_sections`]; `new` uses 0.9 and 0.5).
     pub fn with_sections(fs_out: f64, body: HumanBody, oversample: usize, trachea_dx: f64, nasal_dx: f64) -> Self {
+        Self::with_sections_courant(fs_out, body, oversample, trachea_dx, nasal_dx, 0.93)
+    }
+
+    /// [`HumanVoice::with_sections`] on [`HumanAirway::with_sections_courant`] (MPC port, os2-research).
+    pub fn with_sections_courant(fs_out: f64, body: HumanBody, oversample: usize, trachea_dx: f64, nasal_dx: f64, courant: f64) -> Self {
         let m = oversample;
         let fs = fs_out * m as f64;
-        let airway = HumanAirway::with_sections(fs, body, trachea_dx, nasal_dx);
+        let airway = HumanAirway::with_sections_courant(fs, body, trachea_dx, nasal_dx, courant);
         let n_tract = airway.n_ph + airway.n_or;
         let mut v = HumanVoice {
             fs_out,
@@ -433,6 +441,7 @@ impl HumanVoice {
             bend: 1.0,
             post: [Biquad::default(); 5],
             post_n: 0,
+            telemetry: true,
         };
         let x = v.artic.x;
         v.airway.apply(&x, 0.0);
@@ -499,6 +508,9 @@ impl HumanVoice {
     /// (MPC port; `AirwayNetwork::set_fast`). Off by default.
     pub fn set_fast_airway(&mut self, on: bool) {
         self.airway.net.set_fast(on);
+        // os2-research: render reads only the glottis' two pressures every sample (exact)
+        let (sub, supra) = (self.airway.trachea.last_node(), self.airway.pharynx.first_node());
+        self.airway.net.set_fast_watch(&[sub, supra]);
     }
 
     /// Whether a contact correction recomputes the geometry in the same step (default true; MPC
@@ -557,6 +569,18 @@ impl HumanVoice {
 
     /// MPC port (alias-exp): take the geometry step's slew limits in `n` sub-steps (see
     /// `HumanAirway::slew_substeps`); `anat_every` sub-steps match the per-step anatomy's easing.
+    /// os2-research: the lean step for an oversampled airway (`AirwayNetwork::set_fast_lean`, a
+    /// single-precision decimator). Needs the fast airway. Changes the output bits.
+    pub fn set_lean_step(&mut self, on: bool) {
+        self.airway.net.set_fast_lean(on);
+        self.dec.set_f32(on && self.m > 1);
+    }
+
+    /// os2-research: skip the glottal scope and the pressure RMS (telemetry for the UI) when off.
+    pub fn set_telemetry(&mut self, on: bool) {
+        self.telemetry = on;
+    }
+
     pub fn set_slew_substeps(&mut self, n: usize) {
         self.airway.slew_substeps = n.max(1);
     }
@@ -683,6 +707,9 @@ impl HumanVoice {
                     *o = v as f32;
                     self.out_acc += v * v;
                     self.out_count += 1;
+                    if !self.telemetry {
+                        continue;
+                    }
                     // glottal scope at output rate
                     self.scope_area[self.scope_pos] = a as f32;
                     self.scope_flow[self.scope_pos] = net.u[gp] as f32;
@@ -696,7 +723,7 @@ impl HumanVoice {
                 }
                 // decimated RMS accumulation for the pressure visualisation
                 self.sub = self.sub.wrapping_add(1);
-                if self.sub & 3 == 0 {
+                if self.telemetry && self.sub & 3 == 0 {
                     let p = &self.airway.net.p;
                     for k in 0..n_ph {
                         let v = p[ph_first + k];

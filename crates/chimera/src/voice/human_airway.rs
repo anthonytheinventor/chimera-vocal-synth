@@ -120,15 +120,23 @@ impl HumanAirway {
     /// scale; `new` uses 0.9 and 0.5). Longer sections mean fewer nodes and a cheaper step, and
     /// waves above a lower frequency are less accurate there (MPC port: a lean airway).
     pub fn with_sections(fs: f64, body: HumanBody, trachea_dx: f64, nasal_dx: f64) -> Self {
+        Self::with_sections_courant(fs, body, trachea_dx, nasal_dx, 0.93)
+    }
+
+    /// [`HumanAirway::with_sections`] with the pharynx and oral tubes cut for this Courant number at
+    /// their shortest expected lengths (0.93 in `with_sections`). MPC port (alias-exp): more sections
+    /// raise the airway grid's cutoff (fs/π·asin(c·T/dx)), which sits at 10-14 kHz at 1x 44.1 kHz.
+    pub fn with_sections_courant(fs: f64, body: HumanBody, trachea_dx: f64, nasal_dx: f64, courant: f64) -> Self {
         let k = body.scale;
         let tract = HumanVocalTract::new(body);
         let mut net = AirwayNetwork::new(fs);
         let dx_min = (C_SOUND / fs) / 0.93;
+        let dx_tract = (C_SOUND / fs) / courant;
         // node counts from the shortest expected lengths (larynx raised, lips retracted)
         let ph_min_len = 8.7 * k * (0.55 + 0.45 * body.pharynx) - 1.6 * k;
         let or_min_len = 8.3 * k - 1.0 * k;
-        let n_ph = (8.0f64).max((ph_min_len / dx_min).floor()) as usize;
-        let n_or = (8.0f64).max((or_min_len / dx_min).floor()) as usize;
+        let n_ph = (8.0f64).max((ph_min_len / dx_tract).floor()) as usize;
+        let n_or = (8.0f64).max((or_min_len / dx_tract).floor()) as usize;
 
         let tr_len = 12.0 * k;
         let trachea = net.add_tube(TubeSpec::new("trachea", js_max(6.0, (tr_len / js_max(dx_min, trachea_dx * k)).floor()) as usize, tr_len, Area::Uniform(2.5 * k * k)).wall(Some(WALL_TRACHEA)));
