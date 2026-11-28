@@ -101,6 +101,11 @@ pub struct HumanAirway {
     /// areas committed at the start of the current control step (slew-limit baseline)
     base: Option<[Vec<f64>; 4]>,
     base_dt: f64,
+    /// MPC port (alias-exp): the slew limits of a geometry step taken in this many sub-steps (1 =
+    /// one). With the anatomy every n control steps, n sub-steps ease a closure into its seal as
+    /// the per-step anatomy did, instead of one long Euler step that hits zero area with speed.
+    pub slew_substeps: usize,
+    sub_scratch: Option<[Vec<f64>; 8]>,
     noise_list: Vec<NoiseSpec>,
     scratch_frame: HumanFrame,
 }
@@ -210,6 +215,8 @@ impl HumanAirway {
             base: None,
             base_dt: 0.0,
             noise_list: Vec::with_capacity(8),
+            slew_substeps: 1,
+            sub_scratch: Some([vec![0.0; n_ph], vec![0.0; n_or], vec![0.0; n_ph], vec![0.0; n_or], vec![0.0; n_ph], vec![0.0; n_or], vec![0.0; n_ph], vec![0.0; n_or]]),
             scratch_frame: HumanFrame::with_capacity(),
         }
     }
@@ -279,7 +286,7 @@ impl HumanAirway {
             let lip_r = self.lip_open_rate * k2;
             // opening rate of section i at area A: the sections ahead of the teeth are the lips'
             let open_rate = |i: usize, lips_from: usize, area: f64| -> f64 { if i < lips_from { open_r } else { lip_r + (open_r - lip_r) * smooth(lo, 2.0 * lo, area) } };
-            let clamp_arr = |cur: &mut [f64], old: &[f64], mins: &mut [f64], old_mins: &[f64], lips_from: usize| {
+            let clamp_arr = |cur: &mut [f64], old: &[f64], mins: &mut [f64], old_mins: &[f64], lips_from: usize, dt: f64| {
                 for i in 0..cur.len() {
                     let d = cur[i] - old[i];
                     if d > 0.0 {
@@ -313,9 +320,39 @@ impl HumanAirway {
                     }
                 }
             };
-            clamp_arr(&mut self.ph_areas, &base[0], &mut self.ph_min, &base[2], usize::MAX);
             let lips_from = (self.or_areas.len() as f64 * (1.0 - (f.lip_s - f.teeth_s) / or_len)) as usize;
-            clamp_arr(&mut self.or_areas, &base[1], &mut self.or_min, &base[3], lips_from);
+            let subs = self.slew_substeps.max(1);
+            if subs == 1 {
+                clamp_arr(&mut self.ph_areas, &base[0], &mut self.ph_min, &base[2], usize::MAX, dt);
+                clamp_arr(&mut self.or_areas, &base[1], &mut self.or_min, &base[3], lips_from, dt);
+            } else {
+                // each sub-step limits the move toward the anatomy's target from where the last one
+                // ended (the targets kept in `sub_t`, the sub-step's start in `sub_b`)
+                let h = dt / subs as f64;
+                let (n_ph, n_or) = (self.n_ph, self.n_or);
+                let st = self.sub_scratch.get_or_insert_with(|| [vec![0.0; n_ph], vec![0.0; n_or], vec![0.0; n_ph], vec![0.0; n_or], vec![0.0; n_ph], vec![0.0; n_or], vec![0.0; n_ph], vec![0.0; n_or]]);
+                let [tph, tor, tphm, torm, bph, bor, bphm, borm] = st;
+                tph.copy_from_slice(&self.ph_areas);
+                tor.copy_from_slice(&self.or_areas);
+                tphm.copy_from_slice(&self.ph_min);
+                torm.copy_from_slice(&self.or_min);
+                bph.copy_from_slice(&base[0]);
+                bor.copy_from_slice(&base[1]);
+                bphm.copy_from_slice(&base[2]);
+                borm.copy_from_slice(&base[3]);
+                for _ in 0..subs {
+                    self.ph_areas.copy_from_slice(tph);
+                    self.or_areas.copy_from_slice(tor);
+                    self.ph_min.copy_from_slice(tphm);
+                    self.or_min.copy_from_slice(torm);
+                    clamp_arr(&mut self.ph_areas, bph, &mut self.ph_min, bphm, usize::MAX, h);
+                    clamp_arr(&mut self.or_areas, bor, &mut self.or_min, borm, lips_from, h);
+                    bph.copy_from_slice(&self.ph_areas);
+                    bor.copy_from_slice(&self.or_areas);
+                    bphm.copy_from_slice(&self.ph_min);
+                    borm.copy_from_slice(&self.or_min);
+                }
+            }
         }
         // A pose past the expected extremes (the tongue pressed into the floor of the mouth moves
         // the pharynx/oral split forward: issue #50, a 5.3 cm oral tube) made sections shorter than

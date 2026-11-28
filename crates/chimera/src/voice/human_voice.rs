@@ -220,6 +220,11 @@ pub struct HumanVoice {
     /// MPC port: recompute the geometry in the same step after a contact correction (default);
     /// off, the corrected articulators take effect at the next geometry step
     contact_reapply: bool,
+    /// MPC port (beat-exp): between geometry passes (anat_every > 1), keep the tongue out of the palate
+    /// with the last pass's contact distances extrapolated along their normals (off by default)
+    pub contact_predict: bool,
+    /// (distance, normal, template x, y) of tip and body at the last geometry pass
+    contact_snap: [(f64, Vec2, f64, f64); 2],
     /// MPC port: how many geometry steps recomputed after a contact correction (diagnostic)
     pub reapplies: u64,
     /// breath gate 0..1 (note on/off)
@@ -267,8 +272,9 @@ pub struct HumanVoice {
     /// pitch bend (ratio), on top of whatever sets the pitch
     pub bend: f64,
     /// MPC port (alias-exp): optional output filters after the DC blocker, before the limiter
-    /// (a notch, then up to two low-pass sections); `post_n` of them run
-    post: [Biquad; 3],
+    /// (a notch, then up to two low-pass sections, then the sections `add_output_*` appended);
+    /// `post_n` of them run
+    post: [Biquad; 5],
     post_n: usize,
 }
 
@@ -301,6 +307,20 @@ impl Biquad {
         let al = sn / (2.0 * q);
         let a0 = 1.0 + al;
         Biquad { b0: 1.0 / a0, b1: -2.0 * c / a0, b2: 1.0 / a0, a1: -2.0 * c / a0, a2: (1.0 - al) / a0, ..Default::default() }
+    }
+    fn peaking(fs: f64, hz: f64, q: f64, db: f64) -> Biquad {
+        let a = crate::math::pow(10.0, db / 40.0);
+        let w = 2.0 * PI * hz / fs;
+        let (c, sn) = (crate::math::cos(w), crate::math::sin(w));
+        let al = sn / (2.0 * q);
+        let a0 = 1.0 + al / a;
+        Biquad { b0: (1.0 + al * a) / a0, b1: -2.0 * c / a0, b2: (1.0 - al * a) / a0, a1: -2.0 * c / a0, a2: (1.0 - al / a) / a0, ..Default::default() }
+    }
+    /// A double zero at fs/2 over a double pole at -r: unity at DC, 0 at Nyquist (r 0.8: -0.5 dB
+    /// at 16 kHz of 44.1).
+    fn nyquist_zero(r: f64) -> Biquad {
+        let g = (1.0 + r) * (1.0 + r) / 4.0;
+        Biquad { b0: g, b1: 2.0 * g, b2: g, a1: 2.0 * r, a2: r * r, ..Default::default() }
     }
     #[inline]
     fn run(&mut self, x: f64) -> f64 {
@@ -355,6 +375,8 @@ impl HumanVoice {
             anat_phase: 0,
             idle: false,
             contact_reapply: true,
+            contact_predict: false,
+            contact_snap: [(1.0, Vec2 { x: 0.0, y: -1.0 }, 0.0, 0.0); 2],
             reapplies: 0,
             gate: 0.0,
             gate_target: 0.0,
@@ -392,7 +414,7 @@ impl HumanVoice {
             lim_release: exp(-1.0 / (0.2 * fs_out)),
             max_penetration: 0.1,
             bend: 1.0,
-            post: [Biquad::default(); 3],
+            post: [Biquad::default(); 5],
             post_n: 0,
         };
         let x = v.artic.x;
@@ -487,6 +509,30 @@ impl HumanVoice {
                 self.post_n += 1;
             }
         }
+    }
+
+    /// MPC port (beat-exp): after `set_output_filters` (which clears these), a peaking section
+    /// (`db` at `hz`, quality `q`). Ignored once the chain is full.
+    pub fn add_output_peak(&mut self, hz: f64, q: f64, db: f64) {
+        if self.post_n < self.post.len() {
+            self.post[self.post_n] = Biquad::peaking(self.fs_out, hz, q, db);
+            self.post_n += 1;
+        }
+    }
+
+    /// MPC port (beat-exp): after `set_output_filters`, a zero at the output's Nyquist frequency
+    /// (see `Biquad::nyquist_zero`): at 1x, geometry every 4 samples leaves a line at fs/2.
+    pub fn add_output_nyquist_zero(&mut self, r: f64) {
+        if self.post_n < self.post.len() {
+            self.post[self.post_n] = Biquad::nyquist_zero(r);
+            self.post_n += 1;
+        }
+    }
+
+    /// MPC port (alias-exp): take the geometry step's slew limits in `n` sub-steps (see
+    /// `HumanAirway::slew_substeps`); `anat_every` sub-steps match the per-step anatomy's easing.
+    pub fn set_slew_substeps(&mut self, n: usize) {
+        self.airway.slew_substeps = n.max(1);
     }
 
     pub fn set_anat_every(&mut self, n: usize) {
@@ -715,6 +761,11 @@ impl HumanVoice {
                 self.reapplies += 1;
             }
             self.airway.net.begin_block(self.ctrl_every * n);
+            if self.contact_predict {
+                self.snap_contacts();
+            }
+        } else if self.contact_predict {
+            self.predict_contacts();
         }
         self.anat_phase = (self.anat_phase + 1) % self.anat_every;
         self.ctrl_counter = self.ctrl_every as i64;
@@ -777,6 +828,42 @@ impl HumanVoice {
             self.airway.net.silence();
         } else {
             self.idle = false;
+        }
+    }
+
+    /// MPC port (beat-exp): the contact distances of the pass just made (after its correction: a corrected
+    /// articulator sits at the limit), with the articulators' template positions.
+    fn snap_contacts(&mut self) {
+        let tract = &self.airway.tract;
+        let lim = -self.max_penetration * tract.scale();
+        let x = &self.artic.x;
+        self.contact_snap[0] = (js_max(tract.contact_tip, lim), tract.contact_tip_n, x.get(ArticKey::TtX), x.get(ArticKey::TtY));
+        self.contact_snap[1] = (js_max(tract.contact_body, lim), tract.contact_body_n, x.get(ArticKey::TbX), x.get(ArticKey::TbY));
+    }
+
+    /// MPC port (beat-exp): between passes, each distance moved by the articulator's travel along the normal
+    /// (template to body cm as in `enforce_contacts`); past the limit, the same correction.
+    fn predict_contacts(&mut self) {
+        let k = self.airway.tract.scale();
+        let lim = -self.max_penetration * k;
+        for (i, (kx, ky)) in [(ArticKey::TtX, ArticKey::TtY), (ArticKey::TbX, ArticKey::TbY)].into_iter().enumerate() {
+            let (d0, n, x0, y0) = self.contact_snap[i];
+            let artic = &mut self.artic;
+            let sx = (if artic.x.get(kx) > 0.5 { 1.0 / 0.86 } else { 1.0 }) / k;
+            let sy = 1.0 / k;
+            let d = d0 + n.x * (artic.x.get(kx) - x0) / sx + n.y * (artic.x.get(ky) - y0) / sy;
+            if !(d < lim) {
+                continue;
+            }
+            let depth = lim - d;
+            *artic.x.get_mut(kx) += n.x * depth * sx;
+            *artic.x.get_mut(ky) += n.y * depth * sy;
+            let (ix, iy) = (kx.index(), ky.index());
+            let vn = artic.v[ix] * n.x / sx + artic.v[iy] * n.y / sy;
+            if vn < 0.0 {
+                artic.v[ix] -= vn * n.x * sx;
+                artic.v[iy] -= vn * n.y * sy;
+            }
         }
     }
 
