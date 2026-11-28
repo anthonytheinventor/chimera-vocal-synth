@@ -703,12 +703,30 @@ impl AirwayNetwork {
                 self.psrc[j] = 0.0;
             }
             // lpsrc was cleared by the last fused pass
+            if !LEAN_FUSED {
+                f.lpsrc.fill(0.0);
+            }
             if !self.noise.is_empty() {
                 self.fast_noise(&mut f);
             }
-            self.fast_scalar_branches(&mut f);
-            let vc = if self.enable_volume_source { self.vol_lp_coef as f32 } else { -1.0 };
-            let wall_rad_sum = f.fused(self.inv_t as f32, self.t as f32, vc) as f64;
+            let wall_rad_sum = if LEAN_FUSED {
+                self.fast_scalar_branches(&mut f);
+                let vc = if self.enable_volume_source { self.vol_lp_coef as f32 } else { -1.0 };
+                f.fused(self.inv_t as f32, self.t as f32, vc) as f64
+            } else {
+                // the separate passes, in the plain step's order
+                if self.enable_volume_source {
+                    f.vol_source(self.vol_lp_coef as f32);
+                } else {
+                    f.fs.fill(0.0);
+                }
+                f.links(self.inv_t as f32);
+                f.link_flows();
+                self.fast_scalar_branches(&mut f);
+                let w = f.walls(self.t as f32) as f64;
+                f.nodes();
+                w
+            };
             let rad_total = self.fast_special_nodes(&mut f, wall_rad_sum);
             match &f.watch_only {
                 Some(w) => {
@@ -819,7 +837,7 @@ impl AirwayNetwork {
         let energy_safe = self.energy_safe;
         let lin_kin = self.approx & APPROX_KINETIC != 0;
         let n = self.n_nodes;
-        let tgt: &mut Vec<f32> = if f.lean { &mut f.sfs } else { &mut f.fs };
+        let tgt: &mut Vec<f32> = if f.lean && LEAN_FUSED { &mut f.sfs } else { &mut f.fs };
         for s in f.sb.iter_mut() {
             let (j, a, b) = (s.j, s.a, s.b);
             if s.port {
@@ -1196,6 +1214,10 @@ impl Fast {
         }
     }
 }
+
+/// os2-research: the lean step's one fused vector pass (false: the plain step's separate passes, which counted
+/// about 110 instructions per frame fewer at 2x on arm32: the fused loop's ~25 streams cost an address add each)
+const LEAN_FUSED: bool = false;
 
 /// os2-research: the lean links' divide with two Newton steps (false: one)
 #[cfg(all(target_arch = "arm", feature = "neon"))]
