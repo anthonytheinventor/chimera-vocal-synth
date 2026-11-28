@@ -623,8 +623,9 @@ impl AirwayNetwork {
                 let c = f.gc[i] as f64;
                 let (h, g) = (f.rad_h[r], f.rad_g[r]);
                 f.rad_a[r] = c * self.inv_t - 0.5 * h - g;
-                f.rad_bi[r] = 1.0 / (c * self.inv_t + 0.5 * h + g);
-                if glide && old[1] != 0.0 && f.gmask & 32 != 0 {
+                // 0 marks a radiating junction under the floor: its compliance can change per sample
+                f.rad_bi[r] = if self.is_junction[i] && self.enable_junction_floor { 0.0 } else { 1.0 / (c * self.inv_t + 0.5 * h + g) };
+                if glide && old[1] != 0.0 && f.rad_bi[r] != 0.0 && f.gmask & 32 != 0 {
                     let ig = 1.0 / steps as f64;
                     let new = [f.rad_a[r], f.rad_bi[r], f.rad_h[r], f.rad_g[r]];
                     for q in 0..4 {
@@ -818,15 +819,19 @@ impl AirwayNetwork {
         let energy_safe = self.energy_safe;
         let lin_kin = self.approx & APPROX_KINETIC != 0;
         let n = self.n_nodes;
+        let tgt: &mut Vec<f32> = if f.lean { &mut f.sfs } else { &mut f.fs };
         for s in f.sb.iter_mut() {
             let (j, a, b) = (s.j, s.a, s.b);
             if s.port {
-                let mut ap = self.port_area[j] + self.port_area_step[j];
+                // SAFETY (this loop): j is a branch, a and b nodes (finalize checks them)
+                let mut ap = unsafe { *self.port_area.get_unchecked(j) + *self.port_area_step.get_unchecked(j) };
                 if ap < 0.0 {
                     ap = 0.0;
                 }
-                self.port_area[j] = ap;
-                self.branch_area[j] = ap;
+                unsafe {
+                    *self.port_area.get_unchecked_mut(j) = ap;
+                    *self.branch_area.get_unchecked_mut(j) = ap;
+                }
                 if ap < closed {
                     s.u = 0.0;
                     s.mom = 0.0;
@@ -871,7 +876,7 @@ impl AirwayNetwork {
             debug_assert!(a < n && b < n);
             // SAFETY: a branch's ends are nodes (finalize checks it) and the node arrays hold n + 4
             let (pa, pb) = unsafe { (*f.p.get_unchecked(a) as f64, *f.p.get_unchecked(b) as f64) };
-            let c = pa - pb + self.psrc[j] + m0 * inv_t;
+            let c = pa - pb + unsafe { *self.psrc.get_unchecked(j) } + m0 * inv_t;
             let bq = s.bq;
             debug_assert!(bq == l * inv_t + r);
             let u = if lin_kin {
@@ -888,17 +893,20 @@ impl AirwayNetwork {
             s.u = u;
             s.mom = l * u;
             s.lprev = l;
-            self.u[j] = u;
+            unsafe {
+                *self.u.get_unchecked_mut(j) = u;
+            }
             // SAFETY: as above
             unsafe {
-                let tgt = if f.lean { &mut f.sfs } else { &mut f.fs };
                 *tgt.get_unchecked_mut(a) -= u as f32;
                 *tgt.get_unchecked_mut(b) += u as f32;
             }
             if s.port && s.junction {
                 let il = s.il;
-                self.inv_lsum[a] += il;
-                self.inv_lsum[b] += il;
+                unsafe {
+                    *self.inv_lsum.get_unchecked_mut(a) += il;
+                    *self.inv_lsum.get_unchecked_mut(b) += il;
+                }
             }
         }
     }
@@ -913,7 +921,8 @@ impl AirwayNetwork {
         let floor = self.enable_junction_floor;
         let mut rad_total = wall_rad_sum;
         for &k in &f.special {
-            if f.ar[k] < cl || f.am[k] < cl {
+            // SAFETY: k is a node
+            if unsafe { *f.ar.get_unchecked(k) < cl || *f.am.get_unchecked(k) < cl } {
                 let rr = self.rad_of[k];
                 if rr >= 0 {
                     f.p[k] *= 0.98;
@@ -940,34 +949,41 @@ impl AirwayNetwork {
                 }
                 continue;
             }
-            let mut c = f.gc[k] as f64;
-            let mut tc = f.gtc[k] as f64;
-            if self.is_junction[k] && floor {
-                let c_min = (t2 * self.inv_lsum[k]) / 2.4;
-                if c < c_min {
-                    c = c_min;
-                    tc = t / c;
+            // os2-research: the same arithmetic without bounds checks (exact). SAFETY: a special
+            // node is a node (k < n, the node arrays hold n + 4) and rad_of[k] indexes the radiators.
+            unsafe {
+                let mut c = *f.gc.get_unchecked(k) as f64;
+                let mut tc = *f.gtc.get_unchecked(k) as f64;
+                if *self.is_junction.get_unchecked(k) && floor {
+                    let c_min = (t2 * *self.inv_lsum.get_unchecked(k)) / 2.4;
+                    if c < c_min {
+                        c = c_min;
+                        tc = t / c;
+                    }
                 }
-            }
-            let r = self.rad_of[k];
-            if r < 0 {
-                f.p[k] = (f.p[k] as f64 + tc * f.fs[k] as f64) as f32;
-            } else {
-                let r = r as usize;
-                let (h, g) = (f.rad_h[r], f.rad_g[r]);
-                let p_old = f.p[k] as f64;
-                let ul_prev = self.rad_ul[r];
-                let p_new = if f.lean && !(self.is_junction[k] && floor) {
-                    (p_old * f.rad_a[r] + f.fs[k] as f64 - ul_prev) * f.rad_bi[r]
+                let r = *self.rad_of.get_unchecked(k);
+                let pk = f.p.get_unchecked_mut(k);
+                let fsk = *f.fs.get_unchecked(k) as f64;
+                if r < 0 {
+                    *pk = (*pk as f64 + tc * fsk) as f32;
                 } else {
-                    (p_old * (c * inv_t - 0.5 * h - g) + f.fs[k] as f64 - ul_prev) / (c * inv_t + 0.5 * h + g)
-                };
-                f.p[k] = p_new as f32;
-                let ul = ul_prev + h * (p_old + p_new);
-                self.rad_ul[r] = ul;
-                let ur = 0.5 * (ul_prev + ul) + g * (p_new + p_old);
-                self.rad_u[r] = ur;
-                rad_total += ur;
+                    let r = r as usize;
+                    let (h, g) = (*f.rad_h.get_unchecked(r), *f.rad_g.get_unchecked(r));
+                    let p_old = *pk as f64;
+                    let ul_prev = *self.rad_ul.get_unchecked(r);
+                    let bi = *f.rad_bi.get_unchecked(r);
+                    let p_new = if f.lean && bi != 0.0 {
+                        (p_old * *f.rad_a.get_unchecked(r) + fsk - ul_prev) * bi
+                    } else {
+                        (p_old * (c * inv_t - 0.5 * h - g) + fsk - ul_prev) / (c * inv_t + 0.5 * h + g)
+                    };
+                    *pk = p_new as f32;
+                    let ul = ul_prev + h * (p_old + p_new);
+                    *self.rad_ul.get_unchecked_mut(r) = ul;
+                    let ur = 0.5 * (ul_prev + ul) + g * (p_new + p_old);
+                    *self.rad_u.get_unchecked_mut(r) = ur;
+                    rad_total += ur;
+                }
             }
         }
         rad_total

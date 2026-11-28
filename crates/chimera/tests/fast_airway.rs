@@ -134,3 +134,24 @@ fn the_fast_step_can_be_switched_while_speaking() {
     println!("switched every 37 blocks: {db:.1} dB below");
     assert!(db > 40.0, "switching the fast step on and off changed the speech: {db:.1} dB");
 }
+
+/// os2-research: the lean oversampled step (fused pass, geometry every 16 samples with glides in
+/// sub-steps of 4) against the plain fast step, at every device rate and the 2x the MPC would use.
+#[test]
+fn the_lean_glided_step_holds_and_speaks_like_the_fast_step() {
+    for fs in [16000.0, 22050.0, 32000.0, 44100.0, 48000.0, 96000.0] {
+        let os = oversample_for(fs).max(2);
+        for (body, name, f0) in VOICES {
+            let a = speak(&mut mpc_voice(fs, body, os, true), name, f0, fs);
+            let mut v = mpc_voice(fs, body, os, true);
+            v.set_geo_every(16);
+            v.set_lean_step(true);
+            v.airway.net.set_fast_glides(true, 4, 0xff);
+            let b = speak(&mut v, name, f0, fs);
+            assert!(b.iter().all(|x| x.is_finite()), "{name} at {fs} Hz: non-finite samples");
+            let (ra, rb) = (rms(&a), rms(&b));
+            println!("{name} at {fs} Hz x{os}: RMS {rb:.4} against {ra:.4}, difference {:.1} dB below", below(&a, &b));
+            assert!(rb > 0.9 * ra && rb < 1.1 * ra, "{name} at {fs} Hz: RMS {rb:.4}, the fast step {ra:.4}");
+        }
+    }
+}
