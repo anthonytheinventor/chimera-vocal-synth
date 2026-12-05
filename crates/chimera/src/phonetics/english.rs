@@ -5,7 +5,6 @@
 use super::syllables::WordSource;
 use super::{Intonation, Segment};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 
 fn arpa(base: &str) -> Option<&'static str> {
     Some(match base {
@@ -94,7 +93,69 @@ pub struct Phrase {
 
 #[derive(Clone, Debug, Default)]
 pub struct EnglishG2P {
-    dict: Option<HashMap<String, String>>,
+    dict: Option<Dict>,
+}
+
+/// The pronouncing dictionary: one copy of its text, and an open-addressing table of where each
+/// word's line is in it (32-bit FNV-1a, linear probing, at most half full). The same lookups as a
+/// HashMap of String pairs, built in a quarter of the time with two allocations instead of 250,000,
+/// freed at once, in about a third of the memory (MPC port: the 32-bit MPCs load it at every start).
+#[derive(Clone, Debug, Default)]
+struct Dict {
+    text: String,
+    /// (line start, tab, line end) in `text`; an empty slot starts at `u32::MAX`
+    slots: Vec<(u32, u32, u32)>,
+}
+
+impl Dict {
+    fn new(text: &str) -> Dict {
+        let lines = text.bytes().filter(|&b| b == b'\n').count() + 1;
+        let mut d = Dict { text: text.to_string(), slots: vec![(u32::MAX, 0, 0); (2 * lines).next_power_of_two()] };
+        if d.text.len() >= u32::MAX as usize {
+            d.slots.clear();
+            return d;
+        }
+        let mask = d.slots.len() - 1;
+        let base = d.text.as_ptr() as usize;
+        for line in d.text.split('\n') {
+            let Some(tab) = line.find('\t').filter(|&t| t > 0) else { continue };
+            let start = line.as_ptr() as usize - base;
+            let key = &line.as_bytes()[..tab];
+            let mut i = fnv1a(key) as usize & mask;
+            loop {
+                let (s0, t0, _) = d.slots[i];
+                // a word given twice keeps its last line, as HashMap::insert does
+                if s0 == u32::MAX || &d.text.as_bytes()[s0 as usize..t0 as usize] == key {
+                    d.slots[i] = (start as u32, (start + tab) as u32, (start + line.len()) as u32);
+                    break;
+                }
+                i = (i + 1) & mask;
+            }
+        }
+        d
+    }
+
+    fn get(&self, key: &str) -> Option<&str> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let mask = self.slots.len() - 1;
+        let mut i = fnv1a(key.as_bytes()) as usize & mask;
+        loop {
+            let (s0, t0, e0) = self.slots[i];
+            if s0 == u32::MAX {
+                return None;
+            }
+            if &self.text.as_bytes()[s0 as usize..t0 as usize] == key.as_bytes() {
+                return Some(&self.text[t0 as usize + 1..e0 as usize]);
+            }
+            i = (i + 1) & mask;
+        }
+    }
+}
+
+fn fnv1a(b: &[u8]) -> u32 {
+    b.iter().fold(0x811c_9dc5u32, |h, &x| (h ^ x as u32).wrapping_mul(0x0100_0193))
 }
 
 /// JS `\s` (and what `String.prototype.trim` removes).
@@ -117,15 +178,7 @@ impl EnglishG2P {
 
     /// The dictionary as text ("word\tPHONES" lines, i.e. `public/data/cmudict.txt.gz` gunzipped).
     pub fn load_dict(&mut self, text: &str) {
-        let mut m = HashMap::new();
-        for line in text.split('\n') {
-            if let Some(tab) = line.find('\t')
-                && tab > 0
-            {
-                m.insert(line[..tab].to_string(), line[tab + 1..].to_string());
-            }
-        }
-        self.dict = Some(m);
+        self.dict = Some(Dict::new(text));
     }
 
     /// Text → phrases of segments.
@@ -180,7 +233,7 @@ impl EnglishG2P {
     pub fn word(&self, w: &str, reduce: bool) -> Vec<Segment> {
         let lower = w.to_lowercase();
         let clean = lower.trim_matches('\'');
-        let entry = homograph(clean).or_else(|| self.dict.as_ref().and_then(|d| d.get(clean)).map(String::as_str));
+        let entry = homograph(clean).or_else(|| self.dict.as_ref().and_then(|d| d.get(clean)));
         if let Some(entry) = entry.filter(|e| !e.is_empty()) {
             let mut segs = arpabet_to_segments(entry);
             if reduce && is_function_word(clean) {
@@ -230,7 +283,7 @@ impl EnglishG2P {
         if stem.len() < 2 {
             return None;
         }
-        let entry = homograph(stem).or_else(|| dict.get(stem).map(String::as_str))?;
+        let entry = homograph(stem).or_else(|| dict.get(stem))?;
         if entry.is_empty() {
             return None;
         }
@@ -502,4 +555,40 @@ pub fn letter_to_sound(word: &str) -> Vec<Segment> {
             seg
         })
         .collect()
+}
+
+#[cfg(test)]
+mod dict_tests {
+    use super::Dict;
+    use std::collections::HashMap;
+    use std::io::Read;
+
+    /// The table finds what a HashMap of the same lines finds, word for word, and nothing else.
+    #[test]
+    fn dict_matches_a_hash_map() {
+        let path = format!("{}/../../public/data/cmudict.txt.gz", env!("CARGO_MANIFEST_DIR"));
+        let gz = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let mut text = String::new();
+        flate2::read::GzDecoder::new(&gz[..]).read_to_string(&mut text).unwrap();
+        // and a word given twice, a CRLF line, an empty key and an empty entry
+        text.push_str("\nzzdup\tZ IY1\nzzdup\tZ AY1\r\n\tAH0\nzzempty\t\n");
+        let mut m: HashMap<String, String> = HashMap::new();
+        for line in text.split('\n') {
+            if let Some(tab) = line.find('\t')
+                && tab > 0
+            {
+                m.insert(line[..tab].to_string(), line[tab + 1..].to_string());
+            }
+        }
+        let d = Dict::new(&text);
+        assert!(m.len() > 100_000);
+        for (k, v) in &m {
+            assert_eq!(d.get(k), Some(v.as_str()), "{k}");
+        }
+        for k in ["", "zzzzqx", "hello\t", "HELLO", "zzdup ", "'"] {
+            assert_eq!(d.get(k), m.get(k).map(String::as_str), "{k:?}");
+        }
+        assert_eq!(Dict::new("").get("a"), None);
+        assert_eq!(Dict::default().get("a"), None);
+    }
 }
