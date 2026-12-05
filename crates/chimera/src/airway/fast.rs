@@ -84,6 +84,11 @@ pub(super) struct Fast {
     lub: Vec<f32>,
     lmom: Vec<f32>,
     lpsrc: Vec<f32>,
+    /// the links the noise wrote into `lpsrc` this sample (at most one a source): only those are
+    /// zeroed for the next, not the whole array (MPC port; the same values as clearing it all)
+    lp_dirty: Vec<u32>,
+    /// more writes than `lp_dirty` holds: clear the whole array next time
+    lp_all: bool,
     wv: Vec<f32>,
     wy: Vec<f32>,
     vs1: Vec<f32>,
@@ -263,6 +268,7 @@ impl AirwayNetwork {
         }
         // slots past the last node: a section length of 1 keeps their volume, and so their
         // compliance's reciprocal, finite
+        f.lp_dirty = Vec::with_capacity(len);
         f.dxa = vec![1.0; len];
         f.lbq = vec![1.0; len];
         f.lub = vec![0.0; len + 1];
@@ -344,6 +350,7 @@ impl AirwayNetwork {
             f.lean = on;
             f.sfs.fill(0.0);
             f.lpsrc.fill(0.0);
+            f.lp_dirty.clear();
         }
         self.geo_phase = 0;
     }
@@ -702,10 +709,8 @@ impl AirwayNetwork {
             for &j in &f.scalar_br {
                 self.psrc[j] = 0.0;
             }
-            // lpsrc was cleared by the last fused pass
-            if !LEAN_FUSED {
-                f.lpsrc.fill(0.0);
-            }
+            // lpsrc was cleared by the last fused pass (zeroing its written links again is harmless)
+            f.clear_lpsrc();
             if !self.noise.is_empty() {
                 self.fast_noise(&mut f);
             }
@@ -756,7 +761,7 @@ impl AirwayNetwork {
             self.inv_lsum[k] = f.glsum[k];
         }
         // 2) noise → series pressure sources
-        f.lpsrc.fill(0.0);
+        f.clear_lpsrc();
         for &j in &f.scalar_br {
             self.psrc[j] = 0.0;
         }
@@ -820,6 +825,12 @@ impl AirwayNetwork {
             let lj = f.link_of[j];
             if lj >= 0 {
                 f.lpsrc[lj as usize] += v as f32;
+                // room for every link was reserved: no allocation on the audio thread
+                if f.lp_dirty.len() < f.lp_dirty.capacity() {
+                    f.lp_dirty.push(lj as u32);
+                } else {
+                    f.lp_all = true;
+                }
             } else {
                 self.psrc[j] += v;
             }
@@ -1014,6 +1025,22 @@ impl AirwayNetwork {
 // that do not exist or are closed, and nodes without walls all have zero coefficients (a link's
 // bq is 1 there and an empty slot's section length 1, so the reciprocals stay finite), so their
 // values stay zero.
+
+impl Fast {
+    /// `lpsrc` back to zero: the links the noise wrote last sample (all of it after an overflow)
+    #[inline]
+    fn clear_lpsrc(&mut self) {
+        if self.lp_all {
+            self.lpsrc.fill(0.0);
+            self.lp_all = false;
+        } else {
+            for &j in &self.lp_dirty {
+                self.lpsrc[j as usize] = 0.0;
+            }
+        }
+        self.lp_dirty.clear();
+    }
+}
 
 #[cfg(not(all(target_arch = "arm", feature = "neon")))]
 impl Fast {
