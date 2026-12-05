@@ -169,6 +169,14 @@ export function turkishPhrases(text: string): Phrase[] {
   return call("trPhrases", { text });
 }
 
+/**
+ * Finnish text → phrases of segments. Its spelling rules are the G2P, so there is no dictionary to
+ * load (crates/chimera/src/phonetics/finnish.rs).
+ */
+export function finnishPhrases(text: string): Phrase[] {
+  return call("fiPhrases", { text });
+}
+
 // ------------------------------------------------------------------ planning
 
 export interface PlanOptions {
@@ -187,6 +195,8 @@ export interface PlanOptions {
   /** a sung phrase (planSong sets it): consonants given a pitch hold it, and pitch ramps shrink
    *  to fit short notes */
   sung?: boolean;
+  /** contextual aspiration and weak-vowel timing for English speech or plain IPA Speak input */
+  englishSpeech?: boolean;
 }
 
 export function planUtterance(segments: Segment[], options: PlanOptions): Plan {

@@ -18,7 +18,7 @@
 
 use super::inventory::phoneme;
 use crate::anatomy::human::{ArticKey, BodyMix};
-use super::planner::{PlanOptions, TimedSegment, held_vowel, offglide, onglide, plan_timed, plan_utterance, vowel_artic};
+use super::planner::{EXHALE_LABEL, PlanOptions, TimedSegment, held_vowel, offglide, onglide, plan_timed, plan_utterance, vowel_artic};
 use super::{Bend, Edge, Intonation, Plan, PlannedSegment, Segment, Syllable};
 use crate::control::score::{ControlKey, Gesture, Label, Targets};
 use crate::math::{js_max, js_min};
@@ -37,7 +37,7 @@ fn cdur(ipa: &str, body: BodyMix, k: f64) -> f64 {
 /// nasal codas); otherwise the phoneme's spoken length times `k`. Either is squeezed when a note is
 /// too short for it.
 fn consonants(segs: &[Segment], body: BodyMix, k: f64) -> Vec<Segment> {
-    segs.iter().map(|c| Segment { ipa: c.ipa.clone(), dur: Some(c.dur.unwrap_or_else(|| cdur(&c.ipa, body, k))), aspirated: c.aspirated, vot: c.vot, palatalized: c.palatalized, breathy: c.breathy, ..Default::default() }).collect()
+    segs.iter().map(|c| Segment { ipa: c.ipa.clone(), dur: Some(c.dur.unwrap_or_else(|| cdur(&c.ipa, body, k))), aspirated: c.aspirated, vot: c.vot, short_ramp: c.short_ramp, palatalized: c.palatalized, breathy: c.breathy, ..Default::default() }).collect()
 }
 
 /// A sung vowel (or one half of a diphthong) at the note's pitch, with the sound marks of the
@@ -229,19 +229,19 @@ pub fn plan_song(notes: &[SungNote], o: &SongOptions) -> Plan {
             let start = notes[k].syl.pitch.iter().find(|b| b.at == Edge::Start).map_or(0.0, |b| b.st);
             hz_of(k) * crate::math::pow(2.0, start / 12.0)
         };
-        let mut onsets: Vec<Vec<Segment>> = (i..=j)
-            .map(|k| {
-                if melisma(&notes[k].syl) {
-                    return Vec::new();
-                }
-                let mut on = consonants_at(&notes[k].syl.onset, o.body, 0.8, onset_hz(k));
-                // a rising nucleus's medial glide ends the onset, so it is done by the beat
-                if let Some(a) = onglide(&notes[k].syl.nucleus.ipa) {
-                    on.push(nucleus_part(a, medial_glide(&notes[k].syl), onset_hz(k), &notes[k].syl.nucleus));
-                }
-                on
-            })
-            .collect();
+        let onset_for = |k: usize| {
+            if melisma(&notes[k].syl) {
+                return Vec::new();
+            }
+            let mut on = consonants_at(&notes[k].syl.onset, o.body, 0.8, onset_hz(k));
+            // a rising nucleus's medial glide ends the onset, so it is done by the beat
+            if let Some(a) = onglide(&notes[k].syl.nucleus.ipa) {
+                on.push(nucleus_part(a, medial_glide(&notes[k].syl), onset_hz(k), &notes[k].syl.nucleus));
+            }
+            on
+        };
+        let mut onsets: Vec<_> = (i..=j).map(onset_for).collect();
+        let next_onset = (j + 1 < notes.len()).then(|| starts[j + 1] - total(&onset_for(j + 1)));
         let mut codas: Vec<Vec<Segment>> = (i..=j)
             .map(|k| if k < j && melisma(&notes[k + 1].syl) { Vec::new() } else { consonants_at(&last_of_chain(notes, k).coda, o.body, 0.8, hz_of(k)) })
             .collect();
@@ -254,13 +254,7 @@ pub fn plan_song(notes: &[SungNote], o: &SongOptions) -> Plan {
         // coda's closure): until the voice is gone, but when another phrase
         // follows in this call, only until 50 ms (the hold's release) before that phrase's first
         // consonant, so the hold is out of its way
-        let fade = if j + 1 < notes.len() {
-            let next = &notes[j + 1].syl;
-            let onset = total(&consonants(&next.onset, o.body, 0.8)) + if onglide(&next.nucleus.ipa).is_some() { medial_glide(next) } else { 0.0 };
-            js_min(0.15, js_max(0.0, starts[j + 1] - onset - 0.05 - last_end))
-        } else {
-            0.15
-        };
+        let fade = next_onset.map_or(0.15, |at| js_min(0.15, js_max(0.0, at - 0.05 - last_end)));
         // a syllable that says so (`Syllable::onset_share`) shortens what comes before its vowel
         // to a share of the time since the vowel before: the coda there, its own consonants and
         // glide, and the voice's lag with its aspiration
@@ -327,8 +321,9 @@ pub fn plan_song(notes: &[SungNote], o: &SongOptions) -> Plan {
                     segs.push(Segment { glide: Some(half), ..nucleus_part(b, half, hz, &n.syl.nucleus) });
                 }
                 (Some(b), None) => {
-                    segs.push(nucleus_part(held_vowel(nuc), rest * (1.0 - OFFGLIDE), hz, &n.syl.nucleus));
-                    segs.push(nucleus_part(b, rest * OFFGLIDE, hz, &n.syl.nucleus));
+                    let share = js_min(0.95, js_max(0.05, last_of_chain(notes, k).offglide_share.unwrap_or(OFFGLIDE)));
+                    segs.push(nucleus_part(held_vowel(nuc), rest * (1.0 - share), hz, &n.syl.nucleus));
+                    segs.push(nucleus_part(b, rest * share, hz, &n.syl.nucleus));
                 }
                 (None, _) => segs.push(nucleus_part(held_vowel(nuc), rest, hz, &n.syl.nucleus)),
             }
@@ -351,8 +346,28 @@ pub fn plan_song(notes: &[SungNote], o: &SongOptions) -> Plan {
         }
         if !segs.is_empty() {
             // the planner lays segments out from t0 + 0.06: start so the first vowel lands on its beat
-            let plan = plan_utterance(&segs, &PlanOptions { body: o.body, t0: starts[i] - first_onset - 0.06, f0: Some(hz_of(i)), intonation: Some(Intonation::Flat), sung: Some(true), ..Default::default() });
-            gestures.extend_from_slice(&plan.gestures);
+            let mut plan = plan_utterance(&segs, &PlanOptions { body: o.body, t0: starts[i] - first_onset - 0.06, f0: Some(hz_of(i)), intonation: Some(Intonation::Flat), sung: Some(true), ..Default::default() });
+            if let Some(at) = next_onset {
+                // Let the folds part only when they can open and close before the next sound.
+                // The next phrase's first consonant or medial glide can start before its beat.
+                plan.gestures.retain_mut(|g| {
+                    if g.label_str() != EXHALE_LABEL || g.end() <= at {
+                        return true;
+                    }
+                    if g.t0 >= at {
+                        return false;
+                    }
+                    // With less than a full closing ramp, part the folds less as well.
+                    // A full-strength opening that shuts in a fraction of a millisecond
+                    // would still cut a hole in the preceding vowel.
+                    let close = js_min(g.ramp_out, at - g.t0);
+                    g.strength *= close / g.ramp_out;
+                    g.t1 = at - close;
+                    g.ramp_out = close;
+                    true
+                });
+            }
+            gestures.extend(plan.gestures);
             segments.extend(plan.segments);
             for &(k, a, b) in &bend_spans {
                 bend_gestures(&notes[k].syl.pitch, hz_of(k), a, b, &mut gestures);
@@ -458,6 +473,7 @@ pub struct LiveConsonant {
     pub dur: Option<f64>,
     pub aspirated: Option<bool>,
     pub vot: Option<f64>,
+    pub short_ramp: Option<bool>,
     pub palatalized: Option<bool>,
     pub breathy: Option<bool>,
 }
@@ -473,7 +489,7 @@ impl Cluster {
     fn from_segments(segs: &[Segment]) -> Cluster {
         let mut c = Cluster::default();
         for (slot, s) in c.cs.iter_mut().zip(segs) {
-            *slot = LiveConsonant { ipa: Label::new(&s.ipa), dur: s.dur, aspirated: s.aspirated, vot: s.vot, palatalized: s.palatalized, breathy: s.breathy };
+            *slot = LiveConsonant { ipa: Label::new(&s.ipa), dur: s.dur, aspirated: s.aspirated, vot: s.vot, short_ramp: s.short_ramp, palatalized: s.palatalized, breathy: s.breathy };
             c.n += 1;
         }
         c
@@ -541,7 +557,7 @@ type LiveSegments<'a> = SmallVec<[TimedSegment<'a>; super::planner::INLINE_SEGME
 fn push_consonants<'a>(out: &mut LiveSegments<'a>, c: &'a Cluster, body: BodyMix, k: f64) {
     for c in c.iter() {
         let ipa = c.ipa.as_str();
-        out.push(TimedSegment { ipa, dur: c.dur.unwrap_or_else(|| cdur(ipa, body, k)), aspirated: c.aspirated, vot: c.vot, palatalized: c.palatalized, breathy: c.breathy, ..Default::default() });
+        out.push(TimedSegment { ipa, dur: c.dur.unwrap_or_else(|| cdur(ipa, body, k)), aspirated: c.aspirated, vot: c.vot, short_ramp: c.short_ramp, palatalized: c.palatalized, breathy: c.breathy, ..Default::default() });
     }
 }
 

@@ -56,6 +56,22 @@ fn lyrics_words_melisma_phrase_ends_unreduced_function_words() {
     assert!(syl[1].word_end && !syl[0].word_end);
 }
 
+#[test]
+fn a_lone_hold_before_punctuation_still_holds() {
+    let texts = |t: &str| lyrics_to_syllables(t, &word).iter().map(|s| s.text.clone()).collect::<Vec<_>>();
+    // "~," and "-," dropped the hold: "star ~, how" sang star how, a syllable short for its notes
+    for t in ["star ~, how", "star -, how", "star ~! how", "star ~。how", "star ~ , how"] {
+        let syl = lyrics_to_syllables(t, &word);
+        assert_eq!(texts(t), ["star", "~", "how"], "{t}");
+        assert_eq!(syl[1].melisma, Some(true), "{t}");
+        assert!(syl[1].phrase_end, "{t}: the phrase ends after the hold");
+        assert!(!syl[0].phrase_end, "{t}");
+    }
+    // on a word's edge a mark is still no hold (the TypeScript engine's rule, in its fixture)
+    assert_eq!(texts("star~, how"), ["star", "how"]);
+    assert_eq!(texts("star-, how"), ["star", "how"]);
+}
+
 /// Each syllable as onset+nucleus+coda IPA, joined with "."; a stop's aspiration, when its front end
 /// decides it, as ʰ (aspirated) or ˭ (unaspirated)
 fn sung(text: &str) -> String {

@@ -177,8 +177,11 @@ and the commit history actually cite, and says where they cite nothing.
   calibrated to the men's, women's and children's means of Hillenbrand, Getty, Clark & Wheeler
   (1995). Mandarin's back u `u̠` and ong `ʊ̠` are calibrated to the means of Zee & Lee (2001), "An acoustical
   analysis of the vowels in Beijing Mandarin", Eurospeech 2001, doi 10.21437/Eurospeech.2001-169
-  (10 men and 10 women, 5 repetitions each, LPC at the vowel's midpoint). The other vowels use
-  "typical literature values" whose source isn't recorded.
+  (10 men and 10 women, 5 repetitions each, LPC at the vowel's midpoint). Finnish's `æ̞` (*ä*), `u̝`
+  (*u*) and `ɑ̠` (*a*) are calibrated to Kuronen (2000), Wiik (1965), Iivonen & Laukkanen (1993),
+  Suomi et al. (2008), and Praat formant measurements on Google FLEURS `fi_fi` (full references and
+  measurements in [finnish.md](finnish.md)). The other vowels use "typical literature values" whose
+  source isn't recorded.
 - **Segment durations** (`phonetics/durations.rs`): Klatt's (1979) duration rules as given for
   MITalk in Allen, Hunnicutt & Klatt (1987), ch. 9.
 - **Gestures** (`control/score.rs`, `control/articulators.rs`, `phonetics/planner.rs`): the code
@@ -229,7 +232,9 @@ aren't a source of the current sound.
 These judge the voice and aren't part of its sound: the Children's Song Dataset (Choi, Kim,
 Park, Yong & Nam, ISMIR 2020; [csd-comparison.md](csd-comparison.md)); the TSP speech database
 (P. Kabal, McGill University, 2018) aligned with the Montreal Forced Aligner (McAuliffe et al.,
-Interspeech 2017; [speech-comparison.md](speech-comparison.md)); Whisper (`small.en` through
+Interspeech 2017; [speech-comparison.md](speech-comparison.md)); Google FLEURS `fi_fi` (Conneau et
+al., IEEE SLT 2022, doi 10.1109/SLT54892.2023.10023141, CC BY 4.0) for Finnish formant
+cross-checks ([finnish.md](finnish.md)); Whisper (`small.en` through
 faster-whisper) on Harvard sentences (IEEE 1969); YIN pitch (de Cheveigné & Kawahara 2002);
 and in `chimera diagnose`, the nasality threshold of Bunton & Story (2011), the
 long-term average speech spectrum of Byrne et al. (1994) and Klatt's default formant

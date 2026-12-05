@@ -67,3 +67,71 @@ fn words_that_are_also_object_property_names_do_not_break_the_front_end() {
     assert!(!EnglishG2P::new().is_loaded());
     assert!(EnglishG2P::new().to_phrases("constructor")[0].segments.len() > 3); // no dictionary
 }
+
+#[test]
+fn speech_aspiration_follows_english_word_and_syllable_onsets() {
+    use chimera::control::score::ControlKey;
+    use chimera::phonetics::planner::{PlanOptions, plan_utterance};
+
+    for (text, expected) in [
+        ("apply", &[0.36][..]),
+        ("betray", &[0.36][..]),
+        ("play", &[0.36][..]),
+        ("up-to-go", &[0.22, 0.36][..]),
+        ("up to go", &[0.22, 0.36][..]),
+        ("actor", &[0.22, 0.22][..]),
+        ("doctor", &[0.22, 0.22][..]),
+        ("after", &[0.22][..]),
+        ("happy", &[0.22][..]),
+        ("upon", &[0.36][..]),
+        ("attack", &[0.36, 0.22][..]),
+    ] {
+        let phrases = g2p().to_phrases(text);
+        let p = &phrases[0];
+        assert_eq!(p.segments.iter().filter(|s| s.word_end == Some(true)).count(), text.split_whitespace().count(), "{text}");
+        let plan = plan_utterance(&p.segments, &PlanOptions { english_speech: true, ..Default::default() });
+        let aspiration: Vec<_> = plan.gestures.iter().filter(|g| g.label_str() == "aspiration")
+            .map(|g| g.targets.get(ControlKey::ABDUCTION).unwrap())
+            .collect();
+        assert_eq!(aspiration, expected, "{text}");
+    }
+
+    for text in ["city", "better"] {
+        assert!(g2p().to_phrases(text)[0].segments.iter().any(|s| s.ipa == "ɾ"), "{text}");
+    }
+}
+
+#[test]
+fn possessive_dictionary_stems_do_not_fall_back_to_rules() {
+    let g = g2p();
+    // Possessives missing from CMUdict previously fell through to letter_to_sound
+    // ("silicon's" → saɪlaɪkɑns, "memory's" → mɛmɔɹaɪs, "womens'" → woʊmɛns).
+    assert_eq!(ipa(&g.word("silicon's", false)), "sɪləkənz");
+    assert_eq!(ipa(&g.word("memory's", false)), "mɛmɚiz");
+
+    // All three 's / s' voicing allomorphs (/ɪz/, /s/, /z/)
+    assert_eq!(ipa(&g.word("quartz's", false)), "kwɔɹtsɪz");
+    assert_eq!(ipa(&g.word("cobalt's", false)), "koʊbɔlts");
+    assert_eq!(ipa(&g.word("womens'", false)), "wɪmənz");
+    assert_eq!(ipa(&g.word("silicons'", false)), "sɪləkənz");
+
+    // Hyphenated compounds split first so exact dictionary parts (`grandmother's`, `safes`)
+    // win, while OOV possessive parts still recover their stem (`born-silicon's`, `sub-womens'`).
+    assert_eq!(ipa(&g.word("great-grandmother's", false)), "gɹeɪtgɹændmʌðɚz");
+    assert_eq!(ipa(&g.word("fail-safes", false)), "feɪlseɪfs");
+    assert_eq!(ipa(&g.word("born-silicon's", false)), "bɔɹnsɪləkənz");
+    assert_eq!(ipa(&g.word("sub-womens'", false)), "sʌbwɪmənz");
+
+    // Non-possessive words stay on `main`'s dictionary/rule behavior (regressions from broader
+    // `-s`/`-ed` stripping reviews).
+    assert_eq!(ipa(&g.word("hayseed", false)), "heɪsid");
+    assert_eq!(ipa(&g.word("bargees", false)), "bɑɹdʒiz");
+    assert_eq!(ipa(&g.word("'bargees'", false)), "bɑɹdʒiz");
+    assert_eq!(ipa(&g.word("prised", false)), "pɹaɪsd");
+    assert_eq!(ipa(&g.word("seined", false)), "seɪnd");
+    assert_eq!(ipa(&g.word("teared", false)), "tiɹd");
+    assert_eq!(ipa(&g.word("consorts", false)), "kɑnsɔɹts");
+
+    // Without a loaded dictionary, rule fallback stays unchanged
+    assert_eq!(ipa(&EnglishG2P::new().word("silicon's", false)), "saɪlaɪkɑns");
+}

@@ -198,11 +198,67 @@ impl EnglishG2P {
             }
             return segs;
         }
-        // hyphenated compounds
+        // hyphenated compounds (before possessive recovery so exact dictionary parts like
+        // `grandmother's` win over whole-compound stem stripping)
         if clean.contains('-') {
-            return clean.split('-').flat_map(|p| self.word(p, reduce)).collect();
+            let split_src = if !lower.starts_with('\'') && lower.ends_with("s'") { lower.as_str() } else { clean };
+            let mut segments = Vec::new();
+            for part in split_src.split('-') {
+                let mut component = self.word(part, reduce);
+                if reduce && !segments.is_empty() && let Some(first) = component.first_mut() {
+                    first.component_start = true;
+                }
+                segments.append(&mut component);
+            }
+            return segments;
+        }
+        // possessive `'s` / `s'` on a dictionary stem ("silicon's", "memory's", "womens'")
+        if let Some(segs) = self.possessive(&lower, clean) {
+            return segs;
         }
         letter_to_sound(clean)
+    }
+
+    /// Possessive `'s` or plural possessive `s'` missing from CMUdict whose stem is in the dictionary.
+    fn possessive(&self, lower: &str, clean: &str) -> Option<Vec<Segment>> {
+        let dict = self.dict.as_ref()?;
+        let stem = clean.strip_suffix("'s").or_else(|| {
+            (!lower.starts_with('\'') && lower.ends_with("s'") && !clean.ends_with("ss"))
+                .then(|| clean.strip_suffix('s'))
+                .flatten()
+        })?;
+        if stem.len() < 2 {
+            return None;
+        }
+        let entry = homograph(stem).or_else(|| dict.get(stem).map(String::as_str))?;
+        if entry.is_empty() {
+            return None;
+        }
+        let mut segs = arpabet_to_segments(entry);
+        append_s(&mut segs);
+        Some(segs)
+    }
+}
+
+fn is_sibilant(ipa: &str) -> bool {
+    matches!(ipa, "s" | "z" | "ʃ" | "ʒ" | "tʃ" | "dʒ")
+}
+
+fn push_seg(segs: &mut Vec<Segment>, ipa: &str) {
+    segs.push(Segment { ipa: ipa.to_string(), stress: Some(0), ..Default::default() });
+}
+
+/// Appends the English `'s`/`s'` voicing allomorph: /ɪz/ after sibilants, /s/ after voiceless
+/// obstruents, /z/ otherwise.
+fn append_s(segs: &mut Vec<Segment>) {
+    match segs.last().map(|s| s.ipa.as_str()) {
+        Some(last) if is_sibilant(last) => {
+            push_seg(segs, "ɪ");
+            push_seg(segs, "z");
+        }
+        Some("p" | "t" | "k" | "f" | "θ") => push_seg(segs, "s"),
+        Some(_) => push_seg(segs, "z"),
+        None => {}
     }
 }
 
@@ -275,7 +331,7 @@ fn apply_allophones(segs: &mut [Segment]) {
         let s = &mut segs[i];
         // /t d/ between a vowel and an unstressed vowel → tap ("water", "ladder", "got it"), but not
         // at the start of a word ("were disputing" keeps its /d/)
-        if (s.ipa == "t" || s.ipa == "d") && pv && nv && !next_stressed && !prev_word_end {
+        if (s.ipa == "t" || s.ipa == "d") && pv && nv && !next_stressed && !prev_word_end && !s.component_start {
             s.ipa = "ɾ".into();
         }
     }
