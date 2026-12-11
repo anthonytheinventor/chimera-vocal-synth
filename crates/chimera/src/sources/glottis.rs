@@ -178,8 +178,10 @@ impl ParametricGlottis {
         self.voicing_sm += self.voice_coef * (target - self.voicing_sm);
         self.voicing = self.voicing_sm;
 
-        // phase advance with per-cycle perturbations
-        self.phase += (f0 / self.fs) / self.cycle_period_scale;
+        // phase advance with per-cycle perturbations, at most half a cycle a sample (a plugin's bends
+        // can ask for more than the rate): a cycle is paid back one a sample, so a faster phase ran
+        // up a debt that kept the folds silent long after the pitch came down
+        self.phase += js_min((f0 / self.fs) / self.cycle_period_scale, 0.5);
         if self.phase >= 1.0 {
             self.phase -= 1.0;
             self.cycle_index += 1;

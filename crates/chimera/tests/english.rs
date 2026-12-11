@@ -135,3 +135,93 @@ fn possessive_dictionary_stems_do_not_fall_back_to_rules() {
     // Without a loaded dictionary, rule fallback stays unchanged
     assert_eq!(ipa(&EnglishG2P::new().word("silicon's", false)), "saɪlaɪkɑns");
 }
+
+#[test]
+fn curly_apostrophes_agree_across_word_speak_and_sing() {
+    use chimera::phonetics::syllables::lyrics_to_syllables;
+
+    let g = g2p();
+    let speak_ipa = |text: &str| {
+        let segs: Vec<_> = g.to_phrases(text).into_iter().flat_map(|p| p.segments).collect();
+        ipa(&segs)
+    };
+    let sing_ipa = |text: &str| {
+        lyrics_to_syllables(text, g)
+            .into_iter()
+            .flat_map(|s| s.onset.into_iter().chain(std::iter::once(s.nucleus)).chain(s.coda))
+            .map(|s| s.ipa)
+            .collect::<String>()
+    };
+
+    // Curly apostrophes (`’`, U+2019) match straight `'` everywhere, and direct `word()` agrees
+    // with Speak and Sing across curly possessives, quotes, and the `main`-parity cases.
+    for (curly, ascii) in [
+        ("silicon’s", "silicon's"),
+        ("memory’s", "memory's"),
+        ("quartz’s", "quartz's"),
+        ("cobalt’s", "cobalt's"),
+        ("womens’", "womens'"),
+        ("don’t", "don't"),
+        ("great-grandmother’s", "great-grandmother's"),
+        ("born-silicon’s", "born-silicon's"),
+        ("sub-womens’", "sub-womens'"),
+        ("’round-the-womens’-wear", "'round-the-womens'-wear"),
+    ] {
+        assert_eq!(ipa(&g.word(curly, false)), ipa(&g.word(ascii, false)), "word({curly}) vs word({ascii})");
+        assert_eq!(speak_ipa(curly), speak_ipa(ascii), "Speak({curly}) vs Speak({ascii})");
+        assert_eq!(sing_ipa(curly), sing_ipa(ascii), "Sing({curly}) vs Sing({ascii})");
+    }
+
+    for text in [
+        "‘silicon’s’",
+        "‘hello’",
+        "‘womens’",
+        "‘sub-womens’",
+        "‘sub-womens’-",
+        "-'sub-womens'",
+        "'womens'",
+        "'bargees'",
+        "‘bargees’",
+        "'round-the-womens'-wear",
+        "’round-the-womens’-wear",
+        "‘sub’-womens’",
+        "sub-womens'",
+    ] {
+        let want = ipa(&g.word(text, false));
+        assert_eq!(speak_ipa(text), want, "Speak vs word({text})");
+        assert_eq!(sing_ipa(text), want, "Sing vs word({text})");
+    }
+
+    // Quoted hyphenated compounds stay on `main`'s existing Sing behavior.
+    assert_eq!(sing_ipa("'sub-womens'"), "sʌbwɪmənz");
+    assert_eq!(sing_ipa("'sub'-womens'"), "sʌbwɪmənz");
+    assert_eq!(sing_ipa("’round-the-womens’"), "ɹaʊndðəwɪmənz");
+
+    // Sing keeps `‘` out of English's tokeniser, so mixed-script inputs and chip text stay
+    // identical to `main`.
+    for (quoted, plain) in [
+        ("‘nǐ’", "nǐ"),
+        ("‘‘nǐ’", "nǐ"),
+        ("‘-nǐ’", "nǐ"),
+        ("‘ni3’", "ni3"),
+        ("hello-‘ni3’", "hello ni3"),
+        ("hello‘nǐ’", "hello nǐ"),
+        ("в ‘доме’", "в доме"),
+        ("‘crème’", "crème"),
+    ] {
+        // Compare sounds and syllable metadata only: `‘crème’` keeps the trailing `'` in its
+        // displayed chip (`me'`) while plain `crème` displays `me` (both matching `main`).
+        let strip_text = |s: &str| {
+            lyrics_to_syllables(s, g)
+                .into_iter()
+                .map(|mut sy| {
+                    sy.text.clear();
+                    sy
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(strip_text(quoted), strip_text(plain), "Sing({quoted}) vs Sing({plain})");
+    }
+    let hello_chips: Vec<String> = lyrics_to_syllables("‘hello!’", g).into_iter().map(|s| s.text).collect();
+    assert_eq!(hello_chips, ["hel", "lo"]);
+}

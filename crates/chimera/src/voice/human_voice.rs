@@ -50,6 +50,9 @@ fn default_brightness() -> f64 {
 /// its 0.8 (hill-climb log, experiment 30).
 pub const DEFAULT_SOURCE: VoiceSource = VoiceSource { f0: 110.0, glide: 0.06, pressure: 7.2, breathiness: 0.15, tension: 0.5, fry: 0.0, roughness: 0.1, vibrato_depth: 0.0, vibrato_rate: 6.0, drift: 5.0, voiced: true, brightness: 0.25 };
 
+/// Default (and minimum) pitch glide time constant while a score controls pitch (s).
+pub const SCORE_GLIDE: f64 = 0.03;
+
 /// Vocal effort from the lung pressure (cmH₂O). The folds read 0.8 less than the lungs while the
 /// lungs' port took its share, so `(lungs − 3)/10` was this law on the same folds' pressure. The port's fix
 /// moves neither the folds' pressure nor their effort (hill-climb log, experiment 32).
@@ -271,6 +274,13 @@ pub struct HumanVoice {
     pub max_penetration: f64,
     /// pitch bend (ratio), on top of whatever sets the pitch
     pub bend: f64,
+    /// smoothed pitch bend ratio
+    pub(crate) bend_sm: f64,
+    /// pitch glide time constant while a score controls pitch (s), floored at [`SCORE_GLIDE`]
+    pub score_glide: f64,
+    /// optional pitch-bend glide time constant override (s); `None` uses [`SCORE_GLIDE`] while a
+    /// score controls pitch and `source.glide` otherwise
+    pub bend_glide: Option<f64>,
     /// MPC port (alias-exp): optional output filters after the DC blocker, before the limiter
     /// (a notch, then up to two low-pass sections, then the sections `add_output_*` appended);
     /// `post_n` of them run
@@ -439,6 +449,9 @@ impl HumanVoice {
             lim_release: exp(-1.0 / (0.2 * fs_out)),
             max_penetration: 0.1,
             bend: 1.0,
+            bend_sm: 1.0,
+            score_glide: SCORE_GLIDE,
+            bend_glide: None,
             post: [Biquad::default(); 5],
             post_n: 0,
             telemetry: true,
@@ -476,6 +489,12 @@ impl HumanVoice {
     pub fn set_source(&mut self, values: &SourcePatch) {
         values.apply(&mut self.source);
         self.apply_source();
+    }
+
+    /// Start at the pitch another voice has reached (MPC port: a body change under a held note;
+    /// the voice's own last pitch would slide to the note over the whole glide).
+    pub fn carry_pitch(&mut self, from: &HumanVoice) {
+        self.f0 = from.f0;
     }
 
     /// Add gestures (times on the voice clock).
@@ -800,7 +819,9 @@ impl HumanVoice {
         // contact constraint on the frame computed anyway; re-apply only if a correction was made
         let quiet_inputs = self.gate_target == 0.0 && self.score.size() == 0;
         if self.idle && quiet_inputs {
-            // idle: nothing sounds and nothing asks to; the geometry waits for the next sound
+            // idle: nothing sounds and nothing asks to; the geometry waits for the next sound. A bend
+            // moved in the silence is simply there when it comes (it would slide in from the old one)
+            self.bend_sm = self.bend;
             self.ctrl_counter = self.ctrl_every as i64;
             return;
         }
@@ -857,10 +878,20 @@ impl HumanVoice {
         // vocal effort follows the pressure actually applied: a harder breath (a louder sung note)
         // gives wider, sharper-closing pulses, as in real phonation, not just more flow
         self.glottis.params.effort = effort_at(self.source.pressure * self.gate);
-        // pitch glide
-        let g = js_max(0.002, if self.score_f0.is_some() { 0.03 } else { self.source.glide });
-        self.f0 *= pow(f0_target * self.bend / self.f0, 1.0 - exp(-dt / g));
-        self.glottis.params.f0 = self.f0;
+        // pitch glide: scored note pitch uses score_glide (floored at 30 ms) while unscored pitch
+        // follows source.glide; pitch bend uses bend_glide if set, else 30 ms when scored and
+        // source.glide otherwise
+        let g = if self.score_f0.is_some() { js_max(SCORE_GLIDE, self.score_glide) } else { js_max(0.002, self.source.glide) };
+        self.f0 *= pow(f0_target / self.f0, 1.0 - exp(-dt / g));
+        let gb = match self.bend_glide {
+            Some(b) => js_max(0.002, b),
+            None if self.score_f0.is_some() => SCORE_GLIDE,
+            None => js_max(0.002, self.source.glide),
+        };
+        if self.bend != 1.0 || self.bend_sm != 1.0 {
+            self.bend_sm *= pow(self.bend / self.bend_sm, 1.0 - exp(-dt / gb));
+        }
+        self.glottis.params.f0 = self.f0 * self.bend_sm;
         // smoothed mean flow per tract node (for particle speeds)
         let a = 1.0 - exp(-dt / 0.03);
         let n_ph = self.airway.n_ph;

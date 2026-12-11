@@ -141,6 +141,13 @@ keeps one mask for each and tells the `Singer` only about the first press and th
 `src/ui/midi.ts` does across keyboards. A repeated note-on from the same owner is still a new note, so
 overlapping notes in a piano roll keep the lyrics in step.
 
+In a host's plugin window on macOS the computer keyboard is the host's: the page's
+letters play no notes (`Keys.tsx`) and the page doesn't hold them back, so Ableton Live's computer
+MIDI keyboard isn't joined by a second note an octave off. Z and X still move the on-screen keys.
+Whether a keystroke then reaches the host is up to WKWebView and the host. Windows' WebView2 hands
+the host no keys, so there the page keeps its letters, as does Linux's editor, a page in the user's
+browser (`src/ui/hostKeys.ts`).
+
 ## Real-time safety
 
 `plan_note_on` allocates today (strings per phoneme, a `Vec` per list). The live path becomes
@@ -199,13 +206,31 @@ after it ends, its channel's expression still moves the release.
 - **Pressure** raises the breath, up to 75% above the Breath dial at full pressure, never past the
   dial's top. Poly pressure counts only on the sounding key.
 - **MPE** (host parameter, default on), lower zone only. Channel 1 is the master channel: its bend
-  is the wheel, ±2 semitones. Channels 2–16 are note channels: a note follows its own channel's
+  is the wheel, ± Bend Range semitones (host parameter, 0–24, default 2). Channels 2–16 are note channels: a note follows its own channel's
   bend at ±48 semitones, and its slide moves the brightness up or down from the dial, counted from
-  where the finger landed. With MPE off, a bend on any channel is the ±2 wheel and slide does
+  where the finger landed. With MPE off, a bend on any channel is the wheel and slide does
   nothing. Ableton Live sends MPE only with "Enable MPE Mode" on in the device's context menu.
 
 Pressure and brightness (the Breath and Bright dials included) glide to a new value with a 12 ms
-time constant, so a controller's steps aren't heard. Bend glides with the Glide dial.
+time constant, so a controller's steps aren't heard. Glide never slows a pitch bend: bends move with
+a 30 ms time constant in Sing and Play (and in Speak and Beatbox while a plan holds the pitch, else
+with the voice's 60 ms default). Key-to-key pitch moves follow the Glide parameter (default
+30 ms, range 5–600 ms) per mode:
+
+- **Sing:** note-to-note pitch moves — legato (a new pitch while a key is held), held melismas and
+  key-release fallbacks — glide with Glide, floored at 30 ms (and at least 60 ms during unscored
+  gaps while gliding). Detached notes (including a dash `-` pressed with no key held), same-pitch
+  reattacks during a detached attack and pitch bends stay at the fixed 30 ms time constant
+  regardless of Glide (bends do not follow Glide in Sing, scored or unscored).
+- **Play:** note changes glide across the full 5–600 ms range; pitch bends don't, so a slow Glide
+  doesn't make the wheel sluggish. With MPE, a new key's channel brings its own bend, and the change
+  from the old note's bend to the new one's also moves at 30 ms while the key glides: under a slow
+  Glide, a legato move from a bent note dips by the old bend before gliding on (a few cents for
+  vibrato, an octave for a note bent an octave). Folding that change into the glide was tried and
+  dropped: through VST3 a note-on arrives before its channel's bend reset, so a reused channel's
+  stale bend was folded in too.
+- **Speak and Beatbox:** Glide has no effect (scored pitch contours and hums stay at their fixed
+  30 ms time constant).
 
 Through clap-wrapper's VST3 layer a controller keeps only its last value per block, so controllers
 move in block-sized steps there (the glides cover them), and a controller sent with a note arrives
@@ -218,16 +243,72 @@ Not handled: the same pitch held on two channels is one key (the first note-off 
 
 ## State
 
-Host parameters (automatable): output gain, vibrato depth and rate, breath, pressed, bright,
-breathy, rough, fry, glide, ring, restart lyrics, MPE. IDs are permanent once released.
+Host parameters (automatable; IDs are permanent once released):
 
-Everything else is one `#[persist]` JSON field, `Settings`: lyrics, body, mode, posture (the
-articulators changed from neutral, and `tip_free`), voiced, the Play-mode pitch, the start syllable,
-and a version number. nih-plug restores it before `initialize`, which rebuilds `Core` from it, clears
-`Pending` and bumps the state revision. The cursor, held notes and Play's Breathe hold aren't
-saved.
+- **Voice & host:** `gain` (output gain, −30..12 dB), `vibrato` (0..120 ct), `vibrato_rate`
+  (3.5..7.5 Hz), `breath` (2..22 cmH2O), `pressed`, `bright`, `breathy`, `rough`, `fry` (0..100 %),
+  `glide` (5..600 ms), `bend_range` (the wheel's range each way, 0..24 st in whole steps, default 2; a project
+  saved before it loads at 2), `ring` (epilarynx narrowing, 0..100 %: Sing's Ring and Play's Twang),
+  `restart` (Restart Lyrics On Play), `mpe` (MPE).
+- **Play-mode mouth, tongue and throat (Settings v2, full engine/2D-handle ranges):**
+  `rounding` (`1 − lipWidth`, 0..100 %, default 50 %), `lips_open` (`lipAp`, −0.4..2.4 cm, default 0.7),
+  `lip_protrude` (`lipProt`, −0.2..1.5 cm, default 0.2), `jaw` (−0.1..2.6 cm, default 0.6),
+  `tongue_x` (`tbX`, 1.0..4.8 cm, default 2.9), `tongue_y` (`tbY`, 4.8..9.2 cm, default 6.85),
+  `tongue_tip_x` (`ttX`, 3.5..8.0 cm, default 6.24), `tongue_tip_y` (`ttY`, 5.0..10.8 cm, default 6.81),
+  `tongue_root` (`root`, −1.0..1.0 cm, default 0.0), `tip_curl` (`ttCurl`, 0..100 %, default 0 %),
+  `labiodental` (0..100 %, default 0 %), `lateral` (0..100 %, default 0 %),
+  `soft_palate` (`velum`, −0.25..1.4 cm2, default −0.15; the encoder shows `"Shut"` at or below 0,
+  the face readout shows `"Shut"` at or below 0.02 cm², the 2D handle drags 0..1.4 cm², and DAW text
+  shows `"-0.15 cm2"` while also parsing `"Shut"` back to −0.15), `larynx` (−1.6..1.6 cm, default
+  0.0), `false_folds` (`ventricular`, 0..100 %, default 0 %). Play's encoders and host automation
+  share these full `ARTIC_SPECS` ranges (matching the 2D handles, except Soft Palate's 2D handle
+  which stops at 0) so every place of articulation (including alveolar `/s/`, postalveolar `/ʃ/`,
+  dental `/θ/`, labiodental `/f/`, velar `/x/` and lateral `/ɬ/` fricatives) is reachable without
+  jumps. Parameter automation is read once per host block (`SAMPLE_ACCURATE_AUTOMATION = false`,
+  matching the existing parameters: enabling nih-plug's flag double-offsets mid-block CLAP transport
+  positions in Beatbox).
 
-Body isn't a host parameter: changing it rebuilds the airway and ends the sung notes.
+**Tongue tip auto-pin.** `tip_free` starts `true` so the default sound is unchanged and the tongue
+tip follows `rest_tip(jaw, tbX, tbY)` as the vowel map or tongue body moves. Automating or moving
+either `tongue_tip_x` or `tongue_tip_y` to a new value (from a DAW lane or Play's 2D tip handle)
+pins the tip (`tip_free = false`) so tip automation lanes are never inert; dragging the vowel map or
+double-clicking the tip handle in Play frees it again (`tip_free = true`). One lock-free
+`Arc<AtomicBool>` (`Shared.tip_pinned`) is shared between `PersistedSettings`, the tip parameters'
+callbacks (safe on the audio thread), `Bridge`, `/poll` and `Core`, so rendering, state saving and
+the editor always observe the same ordered state, and `PersistentField::set` restores the saved flag
+after nih-plug restores `state.params`. Known limit: nih-plug's `FloatParam` suppresses `value_changed`
+callbacks when a host sends a bit-identical value to the parameter's current value, so a flat tip
+lane sitting at its exact unchanged default does not pin until it moves.
+
+**Outside Play.** Sing and Speak keep a neutral base posture (`NEUTRAL`, `tip_free = true`) and
+Beatbox keeps `beat_ready(body)`, snapped immediately on mode transitions so the first note or hit
+in the same block never bleeds Play's posture. `ring` (`epilarynx`) stays active in every mode
+because Sing exposes it as Ring and no gesture targets it. In the plugin, the 2D anatomy face is
+read-only in Sing, Speak and Beatbox (drag handles hidden, pointer edits disabled) so drags cannot
+silently rewrite Play's parameters or record DAW automation lanes.
+
+**Migration.** `Settings` is version 2. In `Plugin::filter_state`, a v1 state (or one missing
+`version`) migrates valid finite entries in `Settings.artic` into the 15 new host parameters
+(ignoring malformed entries such as `null` without discarding sibling settings, with
+`rounding = 1 − lipWidth`, and `epilarynx` into `ring` only when `ring` was absent), fills every
+missing new parameter with its neutral default so loading an old project into a modified instance
+resets to neutral, clamps out-of-range articulator values to their parameter bounds, clears
+`Settings.artic`, and bumps `version` to 2. Absent, non-object or unparseable `"settings"` resets
+`Settings` to default rather than retaining the previous project's lyrics, mode or tip pin. (A v1
+project saved while in Beatbox may have stored `beat_ready` in `Settings.artic`; those values
+migrate into Play's parameters while Beatbox itself continues to use `beat_ready(body)`.)
+
+Everything else lives in two `#[persist]` fields: `Settings` (lyrics, body, mode, `tip_free`,
+voiced, the Play-mode pitch `f0`, start syllable, speech, beat, and `version`) and `window` (the
+editor's size). nih-plug restores them before `initialize`, which rebuilds `Core` from them, clears
+`Pending` and bumps the state revision. The cursor, held notes and Play's Breathe hold aren't saved.
+
+Body isn't a host parameter: changing it rebuilds the airway and ends the sung notes. Play's pitch
+(`f0`) stays in `Settings` rather than as a host parameter because MIDI notes and pitch bend
+already drive pitch in Play mode (and body switches reset `f0` to `default_f0(body)`). `lateral` has
+a Play encoder in the Tongue tab; `labiodental` is host-parameter-only because Play's Mouth tab is
+full (4 encoders) and a seventh tab wraps at `LAYOUT_MIN`. `dorsum` stays out because it only
+hollows the blade for beatbox velaric-ingressive clicks (velar `/x/` uses `tongue_x`/`tongue_y`).
 
 ## The bridge
 
@@ -261,10 +342,14 @@ Rust to page, `fetch` over the custom protocol:
 - `/state`, JSON: the whole snapshot of `Settings`, parameters and syllables.
 
 **A restore is a boundary.** Every command carries the revision the page last adopted, and Rust drops
-one from before a restore (except the end of a gesture, which must still close). The page sends edits
-at once instead of coalescing them per frame, so none can wait out a restore. A short transaction lock,
-never on the audio thread, keeps a command's settings and its `Pending` change together against
-`initialize`.
+one from before a restore (except the end of a gesture, which must still close). Active drags on the
+page check the revision and cancel on a restore, and `Bridge` closes any pre-restore open gestures
+when the revision changes. (Known upstream nih-plug limit: events already pushed into nih-plug's
+internal `output_parameter_events` queue before a host calls `state.load` without first running
+`process` or `params.flush` still drain on the next flush, which can overwrite the restored value
+and, for a tip parameter, re-pin `tip_free`.) The page sends edits at once instead of coalescing
+them per frame, so none can wait out a restore. A short transaction lock, never on the audio thread,
+keeps a command's settings and its `Pending` change together against `initialize`.
 
 **One owner for each value.** `mount()` awaits a `/state` snapshot and fills the stores before the
 first render, and in plugin mode `start()` sends nothing: replaying browser defaults would overwrite
@@ -459,9 +544,9 @@ a peak limiter at -1 dBFS (instant attack, 50 ms release). It changes nothing th
 except the 50 ms or so after a peak it turned down, while it lets go.
 
 **State.** `Settings` gains `speech { text, ipa, rate, startLine }` and `beat { steps, bpm, swing,
-preset, mic, follow }`, each with defaults, so older projects load. `playing` isn't saved. Entering
-Beatbox sets the ready posture as the website does. Rust does that as part of the mode command, under
-one transaction and in one `Pending` edit, so neither a held note nor a restore can separate them.
+preset, mic, follow }`, each with defaults, so older projects load. `playing` isn't saved. In
+Beatbox `Core::apply_artic` applies `beat_ready(body)` on the audio thread as part of the mode
+(and body) change, without overwriting Play's host parameters or `Settings.artic`.
 
 ## Releases
 

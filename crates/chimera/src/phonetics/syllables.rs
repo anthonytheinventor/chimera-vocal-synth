@@ -292,7 +292,7 @@ pub fn read_lyrics(text: &str, front_ends: &[&dyn FrontEnd]) -> Vec<Syllable> {
     let mut out: Vec<Syllable> = Vec::new();
     // the word before this one and its front end, within a phrase
     let mut prev: Option<(usize, String)> = None;
-    for tok in lyric_tokens(&text.replace('’', "'"), front_ends) {
+    for tok in lyric_tokens(&super::english::normalize_apostrophes(text), front_ends) {
         match tok {
             Token::Mark(c) if is_lyric_punct(c) => {
                 prev = None;
