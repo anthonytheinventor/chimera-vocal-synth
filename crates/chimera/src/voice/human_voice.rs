@@ -216,6 +216,8 @@ pub struct HumanVoice {
     /// The tract's geometry (anatomy → areas) every this many control steps, the airway gliding
     /// between (MPC port: the anatomy was about a third of the voice on the 32-bit MPC). 1 = every step.
     anat_every: usize,
+    /// this control step has the fast airway's whole state in the f64 arrays (see `control`)
+    net_exported: bool,
     anat_phase: usize,
     /// MPC port: no breath, no score and a silent airway: the samples are zeros and the airway,
     /// the folds and the tract geometry are not computed until breath or a score returns
@@ -289,6 +291,8 @@ pub struct HumanVoice {
     /// os2-research: the glottal scope and the pressure RMS for the UI (default on; off changes
     /// no output sample)
     telemetry: bool,
+    /// the glottal scope runs too (with `telemetry`)
+    scope: bool,
 }
 
 /// A direct-form-I biquad (RBJ cookbook coefficients).
@@ -407,6 +411,7 @@ impl HumanVoice {
             ctrl_every: 64 * m,
             ctrl_counter: 0,
             anat_every: 1,
+            net_exported: false,
             anat_phase: 0,
             idle: false,
             contact_reapply: true,
@@ -455,6 +460,7 @@ impl HumanVoice {
             post: [Biquad::default(); 5],
             post_n: 0,
             telemetry: true,
+            scope: true,
         };
         let x = v.artic.x;
         v.airway.apply(&x, 0.0);
@@ -600,6 +606,11 @@ impl HumanVoice {
         self.telemetry = on;
     }
 
+    /// MPC port: skip the glottal scope alone (the pressure RMS runs with the telemetry).
+    pub fn set_scope(&mut self, on: bool) {
+        self.scope = on;
+    }
+
     pub fn set_slew_substeps(&mut self, n: usize) {
         self.airway.slew_substeps = n.max(1);
     }
@@ -729,16 +740,18 @@ impl HumanVoice {
                     if !self.telemetry {
                         continue;
                     }
-                    // glottal scope at output rate
-                    self.scope_area[self.scope_pos] = a as f32;
-                    self.scope_flow[self.scope_pos] = net.u[gp] as f32;
-                    let ph = self.glottis.cycle_phase();
-                    if ph < self.last_phase {
-                        self.cycle_starts[self.cycle_idx & 7] = self.scope_pos;
-                        self.cycle_idx += 1;
+                    if self.scope {
+                        // glottal scope at output rate
+                        self.scope_area[self.scope_pos] = a as f32;
+                        self.scope_flow[self.scope_pos] = net.u[gp] as f32;
+                        let ph = self.glottis.cycle_phase();
+                        if ph < self.last_phase {
+                            self.cycle_starts[self.cycle_idx & 7] = self.scope_pos;
+                            self.cycle_idx += 1;
+                        }
+                        self.last_phase = ph;
+                        self.scope_pos = (self.scope_pos + 1) % SCOPE_LEN;
                     }
-                    self.last_phase = ph;
-                    self.scope_pos = (self.scope_pos + 1) % SCOPE_LEN;
                 }
                 // decimated RMS accumulation for the pressure visualisation
                 self.sub = self.sub.wrapping_add(1);
@@ -765,11 +778,22 @@ impl HumanVoice {
         // idle, no step ran since the last sync and the two copies agree: skip both copies while
         // it stays idle
         let was_idle = self.idle;
-        if !was_idle {
+        // a step without an anatomy pass changes nothing in the network and reads only the flows
+        // (unless it looks whether the airway is quiet: it exports the rest there): the copies back
+        // would be the values the fast step holds
+        let full = !was_idle && self.anat_phase == 0;
+        if full {
             self.airway.net.fast_export();
+        } else if !was_idle {
+            self.airway.net.fast_export_flows();
+            if self.telemetry {
+                // the pressure RMS reads these
+                self.airway.net.fast_export_pressures();
+            }
         }
+        self.net_exported = full || was_idle;
         self.control_step();
-        if !(was_idle && self.idle) {
+        if self.net_exported && !(was_idle && self.idle) {
             self.airway.net.fast_import();
         }
     }
@@ -902,7 +926,12 @@ impl HumanVoice {
         }
         // idle once the breath has died away and the airway is silent: zero it and stop computing
         let quiet_inputs = self.gate_target == 0.0 && self.score.size() == 0;
-        if quiet_inputs && self.gate.abs() < 1e-5 && self.airway.net.quiet() {
+        let maybe_quiet = quiet_inputs && self.gate.abs() < 1e-5;
+        if maybe_quiet && !self.net_exported {
+            self.airway.net.fast_export();
+            self.net_exported = true;
+        }
+        if maybe_quiet && self.airway.net.quiet() {
             self.idle = true;
             self.gate = 0.0;
             self.p_lung = 0.0;

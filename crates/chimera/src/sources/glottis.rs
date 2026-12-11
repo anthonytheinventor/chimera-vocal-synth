@@ -76,6 +76,9 @@ pub struct ParametricGlottis {
     pub fs: f64,
     pub params: GlottisParams,
     phase: f64,
+    /// f0 and the period scale that `phase_step` (cycles a sample) is for
+    phase_step_of: (f64, f64),
+    phase_step: f64,
     cycle_amp: f64,
     cycle_period_scale: f64,
     cycle_index: u64,
@@ -113,6 +116,8 @@ impl ParametricGlottis {
             fs,
             params: DEFAULT_GLOTTIS,
             phase: 0.0,
+            phase_step_of: (f64::NAN, 0.0),
+            phase_step: 0.0,
             cycle_amp: 1.0,
             cycle_period_scale: 1.0,
             cycle_index: 0,
@@ -181,7 +186,11 @@ impl ParametricGlottis {
         // phase advance with per-cycle perturbations, at most half a cycle a sample (a plugin's bends
         // can ask for more than the rate): a cycle is paid back one a sample, so a faster phase ran
         // up a debt that kept the folds silent long after the pitch came down
-        self.phase += js_min((f0 / self.fs) / self.cycle_period_scale, 0.5);
+        if self.phase_step_of != (f0, self.cycle_period_scale) {
+            self.phase_step_of = (f0, self.cycle_period_scale);
+            self.phase_step = js_min((f0 / self.fs) / self.cycle_period_scale, 0.5);
+        }
+        self.phase += self.phase_step;
         if self.phase >= 1.0 {
             self.phase -= 1.0;
             self.cycle_index += 1;

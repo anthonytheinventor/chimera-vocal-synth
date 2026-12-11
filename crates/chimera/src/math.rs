@@ -160,6 +160,15 @@ pub fn lerp(a: f64, b: f64, t: f64) -> f64 {
 }
 #[inline(always)]
 pub fn smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
+    // the ends without the division (MPC port: the same values)
+    if e1 > e0 {
+        if x <= e0 {
+            return 0.0;
+        }
+        if x >= e1 {
+            return 1.0;
+        }
+    }
     let t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }

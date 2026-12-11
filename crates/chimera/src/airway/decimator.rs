@@ -102,6 +102,11 @@ impl Decimator {
         if !self.h32.is_empty() {
             return self.push32(x);
         }
+        if self.factor == 1 {
+            // the one tap, 1 (MPC port: the sum below without the history)
+            self.value = 0.0 + x;
+            return true;
+        }
         let n = self.h.len();
         self.buf[self.pos] = x;
         self.buf[self.pos + n] = x;

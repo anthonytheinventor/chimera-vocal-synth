@@ -35,7 +35,7 @@ use super::*;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct Fast {
-    /// node slots, a multiple of 4 covering every node; the arrays hold np + 4 (lub np + 5)
+    /// node slots, a multiple of 4 covering every node; the arrays hold np + 4
     np: usize,
     /// per node slot: the branch of the link k → k + 1, or usize::MAX
     link_branch: Vec<usize>,
@@ -49,10 +49,25 @@ pub(super) struct Fast {
     junctions: Vec<usize>,
     /// (junction node, branch) for every series branch ending at a junction
     junction_series: Vec<(usize, usize)>,
+    /// each one's inertance at the last geometry and 1 over it
+    junction_inv: Vec<(f64, f64)>,
+    /// per radiator: the area its inertance, h and g are for, and those
+    rad_at: Vec<[f64; 4]>,
     /// port ends: their pressures go back to the f64 array every sample
     watch: Vec<usize>,
+    /// per branch: its place in `sb`, or -1 for a link
+    sb_of: Vec<i32>,
     /// nodes for the scalar node pass, rebuilt per geometry update
-    special: Vec<usize>,
+    special: Vec<Sp>,
+    /// those that are in it whatever the geometry (the junctions and the radiating ends)
+    always_special: Vec<usize>,
+    /// `special` holds just those
+    special_all: bool,
+    /// the turbulence noise's level scale for this `noise_scale` (both kept to see it change)
+    noise_k: (f64, f64),
+    /// per noise source (its place in the list, a few kept): an area and ν·√(π·area), which holds
+    /// between geometry updates
+    noise_a: [(f64, f64); 8],
     /// per radiator, per geometry update: T/2L and 1/2R
     rad_h: Vec<f64>,
     rad_g: Vec<f64>,
@@ -79,41 +94,26 @@ pub(super) struct Fast {
     glsum: Vec<f64>,
     /// the scalar pass's branches (ports and joints), in branch order
     sb: Vec<Sb>,
-    // state (lub[k + 1] is the link k → k + 1, lub[0] stays 0)
+    /// node pressures and flow sums
     p: Vec<f32>,
-    lub: Vec<f32>,
-    lmom: Vec<f32>,
-    lpsrc: Vec<f32>,
-    /// the links the noise wrote into `lpsrc` this sample (at most one a source): only those are
+    fs: Vec<f32>,
+    /// the rest of the per-sample passes' numbers, four nodes a group, in the order the passes
+    /// read them: one pointer walks each, where an array a number cost an address sum a load
+    lk: Vec<LinkK>,
+    ls: Vec<LinkS>,
+    nk: Vec<NodeK>,
+    ns: Vec<NodeS>,
+    /// the links (and, with PSRC_SB set, the scalar pass's branches) the noise wrote into `psrc` this sample (at most one a source): only those are
     /// zeroed for the next, not the whole array (MPC port; the same values as clearing it all)
     lp_dirty: Vec<u32>,
     /// more writes than `lp_dirty` holds: clear the whole array next time
     lp_all: bool,
-    wv: Vec<f32>,
-    wy: Vec<f32>,
-    vs1: Vec<f32>,
-    vs2: Vec<f32>,
-    fs: Vec<f32>,
-    // link coefficients (closed and empty slots: open 0, bq 1, the rest 0)
-    lopen: Vec<f32>,
-    lbl: Vec<f32>,
-    lbq: Vec<f32>,
-    lkf: Vec<f32>,
-    lkb: Vec<f32>,
-    // node coefficients
-    tcs: Vec<f32>,
-    ws: Vec<f32>,
-    spill: Vec<f32>,
     // constants per node (0 where they do not apply): link slot, ordinary node, wall
     islink: Vec<f32>,
     plain: Vec<f32>,
     wmask: Vec<f32>,
     perim: Vec<f32>,
     viscf: Vec<f32>,
-    wn: Vec<f32>,
-    wk: Vec<f32>,
-    winv: Vec<f32>,
-    wrad: Vec<f32>,
     /// os2-research: per node slot, set by the geometry's vector pass: u32::MAX where the node is
     /// not simple (a candidate for the scalar node pass), and where it may spill its moving-wall
     /// source (raw != 0 and amin < squeeze area); the scalar passes skip groups of four with none
@@ -121,11 +121,9 @@ pub(super) struct Fast {
     nsqz: Vec<u32>,
     /// os2-research: the nodes whose pressures the voice reads every sample (None = every port end)
     watch_only: Option<Vec<usize>>,
-    /// os2-research: the lean step (one fused vector pass, one Newton step in the links' divide,
-    /// the radiating ends' divide per geometry update); changes the output bits
+    /// os2-research: the lean step (the radiating ends' divide per geometry update); changes the
+    /// output bits
     lean: bool,
-    /// the scalar branches' flow sums (lean: the fused pass adds them and clears them)
-    sfs: Vec<f32>,
     /// per radiator (lean): c/T - h/2 - g and 1/(c/T + h/2 + g), per geometry update
     rad_a: Vec<f64>,
     rad_bi: Vec<f64>,
@@ -182,6 +180,113 @@ struct Sb {
     /// os2-research: l/T + r and 1/l with the coefficients (exact: the same expressions, once)
     bq: f64,
     il: f64,
+    /// the noise's pressure source
+    psrc: f64,
+    /// a port's products of constants: of its inertance, its resistance (viscous or slit), its
+    /// entrance and exit losses
+    cl: f64,
+    cr: f64,
+    ckin: f64,
+    ckex: f64,
+}
+
+impl Sb {
+    /// The flow's momentum after the inertance `l` was set. Energy-safe: an inertance that shrinks
+    /// takes the momentum from the flow.
+    #[inline(always)]
+    fn rescale(&mut self, energy_safe: bool) {
+        if energy_safe && self.l < self.lprev {
+            self.mom = self.l * self.u;
+        }
+        self.lprev = self.l;
+    }
+}
+
+impl Sp {
+    /// A radiating end's coefficients with the compliance `c`.
+    #[inline(always)]
+    fn radiator(&mut self, c: f64, inv_t: f64, h: f64, g: f64) {
+        self.num = c * inv_t - 0.5 * h - g;
+        self.den = c * inv_t + 0.5 * h + g;
+    }
+}
+
+/// `Fast::lp_dirty`: the entry is a branch of the scalar pass, not a link
+const PSRC_SB: u32 = 1 << 31;
+
+/// A node of the scalar node pass, with what holds until the next geometry update.
+#[derive(Clone, Copy, Debug)]
+struct Sp {
+    k: usize,
+    kind: SpKind,
+    /// its radiator, if it has one
+    r: usize,
+    radiates: bool,
+    /// a junction under the compliance floor: the Σ 1/L its coefficients are for
+    floor: bool,
+    lsum: f64,
+    /// its compliance and T/C from the geometry
+    gc: f64,
+    gtc: f64,
+    /// T/C with the floor (a plain junction); a radiating end's numerator and denominator
+    tc: f64,
+    num: f64,
+    den: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SpKind {
+    Sealed,
+    Junction,
+    Radiating,
+    /// `Fast::lean`
+    Lean,
+}
+
+/// Four links' coefficients, and the moving-wall source of the nodes they start at, in the order
+/// the links' pass reads them (closed and empty slots: open 0, bq 1, the rest 0).
+#[derive(Clone, Copy, Debug)]
+#[repr(C, align(16))]
+struct LinkK {
+    spill: [f32; 4],
+    /// the noise's pressure source
+    psrc: [f32; 4],
+    kf: [f32; 4],
+    kb: [f32; 4],
+    bq: [f32; 4],
+    open: [f32; 4],
+    l: [f32; 4],
+}
+
+/// Four links' state (the flow and momentum of link k → k + 1 at slot k), and the two low-passes
+/// of the moving-wall source.
+#[derive(Clone, Copy, Debug)]
+#[repr(C, align(16))]
+struct LinkS {
+    vs1: [f32; 4],
+    vs2: [f32; 4],
+    mom: [f32; 4],
+    u: [f32; 4],
+}
+
+/// Four nodes' wall and compliance coefficients, in the order the nodes' pass reads them.
+#[derive(Clone, Copy, Debug)]
+#[repr(C, align(16))]
+struct NodeK {
+    wn: [f32; 4],
+    wk: [f32; 4],
+    winv: [f32; 4],
+    ws: [f32; 4],
+    wrad: [f32; 4],
+    tcs: [f32; 4],
+}
+
+/// Four nodes' wall state.
+#[derive(Clone, Copy, Debug)]
+#[repr(C, align(16))]
+struct NodeS {
+    wv: [f32; 4],
+    wy: [f32; 4],
 }
 
 /// Constants of one geometry update.
@@ -239,6 +344,7 @@ impl AirwayNetwork {
                 for k in [a, b] {
                     if self.is_junction[k] {
                         f.junction_series.push((k, j));
+                        f.junction_inv.push((f64::NAN, 0.0));
                     }
                 }
             }
@@ -262,7 +368,7 @@ impl AirwayNetwork {
         }
         let z = || vec![0.0f32; len];
         for v in [
-            &mut f.ar, &mut f.am, &mut f.vol, &mut f.ast, &mut f.amst, &mut f.dxst, &mut f.ia, &mut f.iam, &mut f.hl, &mut f.hr, &mut f.raw, &mut f.gc, &mut f.gtc, &mut f.lae, &mut f.llp, &mut f.p, &mut f.lmom, &mut f.lpsrc, &mut f.wv, &mut f.wy, &mut f.vs1, &mut f.vs2, &mut f.fs, &mut f.lopen, &mut f.lbl, &mut f.lkf, &mut f.lkb, &mut f.tcs, &mut f.ws, &mut f.spill, &mut f.islink, &mut f.plain, &mut f.wmask, &mut f.perim, &mut f.viscf, &mut f.wn, &mut f.wk, &mut f.winv, &mut f.wrad,
+            &mut f.ar, &mut f.am, &mut f.vol, &mut f.ast, &mut f.amst, &mut f.dxst, &mut f.ia, &mut f.iam, &mut f.hl, &mut f.hr, &mut f.raw, &mut f.gc, &mut f.gtc, &mut f.lae, &mut f.llp, &mut f.p, &mut f.fs, &mut f.islink, &mut f.plain, &mut f.wmask, &mut f.perim, &mut f.viscf,
         ] {
             *v = z();
         }
@@ -270,10 +376,12 @@ impl AirwayNetwork {
         // compliance's reciprocal, finite
         f.lp_dirty = Vec::with_capacity(len);
         f.dxa = vec![1.0; len];
-        f.lbq = vec![1.0; len];
-        f.lub = vec![0.0; len + 1];
+        let o = [0.0; 4];
+        f.lk = vec![LinkK { spill: o, psrc: o, kf: o, kb: o, bq: [1.0; 4], open: o, l: o }; len / 4];
+        f.ls = vec![LinkS { vs1: o, vs2: o, mom: o, u: o }; len / 4];
+        f.nk = vec![NodeK { wn: o, wk: o, winv: o, ws: o, wrad: o, tcs: o }; len / 4];
+        f.ns = vec![NodeS { wv: o, wy: o }; len / 4];
         f.nspec = vec![0; len];
-        f.sfs = vec![0.0; len];
         f.d_bq = vec![0.0; len];
         f.d_bl = vec![0.0; len];
         f.d_tc = vec![0.0; len];
@@ -305,9 +413,16 @@ impl AirwayNetwork {
                 }
             })
             .collect();
+        f.sb_of = vec![-1; nb];
+        for (i, s) in f.sb.iter().enumerate() {
+            f.sb_of[s.j] = i as i32;
+        }
         f.special = Vec::with_capacity(n);
+        f.noise_k = (f64::NAN, 0.0);
+        f.noise_a = [(f64::NAN, 0.0); 8];
         let nr = self.rad_nodes.len();
         f.rad_h = vec![0.0; nr];
+        f.rad_at = vec![[f64::NAN, 0.0, 0.0, 0.0]; nr];
         f.rad_g = vec![0.0; nr];
         f.rad_a = vec![0.0; nr];
         f.rad_bi = vec![0.0; nr];
@@ -316,14 +431,18 @@ impl AirwayNetwork {
             f.islink[k] = if f.link_branch[k] != usize::MAX { 1.0 } else { 0.0 };
             let plain = !self.fixed[k] && self.rad_of[k] < 0 && !(self.is_junction[k] && self.enable_junction_floor);
             f.plain[k] = if plain { 1.0 } else { 0.0 };
+            if !plain && !self.fixed[k] {
+                f.always_special.push(k);
+            }
             f.perim[k] = self.wall_perim[k] as f32;
             f.viscf[k] = self.visc_f[k] as f32;
             if self.has_wall[k] {
                 f.wmask[k] = 1.0;
-                f.wn[k] = self.wall_num[k] as f32;
-                f.wk[k] = self.wall_k[k] as f32;
-                f.winv[k] = self.wall_inv_den[k] as f32;
-                f.wrad[k] = self.wall_rad[k] as f32;
+                let (w, q) = (&mut f.nk[k >> 2], k & 3);
+                w.wn[q] = self.wall_num[k] as f32;
+                w.wk[q] = self.wall_k[k] as f32;
+                w.winv[q] = self.wall_inv_den[k] as f32;
+                w.wrad[q] = self.wall_rad[k] as f32;
             }
         }
         for j in 0..nb {
@@ -348,9 +467,8 @@ impl AirwayNetwork {
     pub fn set_fast_lean(&mut self, on: bool) {
         if let Some(f) = self.fast.as_mut() {
             f.lean = on;
-            f.sfs.fill(0.0);
-            f.lpsrc.fill(0.0);
-            f.lp_dirty.clear();
+            f.lp_all = true;
+            f.clear_lpsrc();
         }
         self.geo_phase = 0;
     }
@@ -389,11 +507,12 @@ impl AirwayNetwork {
             self.amin[k] = f.am[k] as f64;
             self.dx[k] = f.dxa[k] as f64;
             self.vol[k] = f.vol[k] as f64;
-            self.wall_v[k] = f.wv[k] as f64;
-            self.wall_y[k] = f.wy[k] as f64;
-            self.wall_u[k] = (f.ws[k] * f.wv[k]) as f64;
-            self.vol_src1[k] = f.vs1[k] as f64;
-            self.vol_src2[k] = f.vs2[k] as f64;
+            let (w, v, q) = (&f.ns[k >> 2], &f.ls[k >> 2], k & 3);
+            self.wall_v[k] = w.wv[q] as f64;
+            self.wall_y[k] = w.wy[q] as f64;
+            self.wall_u[k] = (f.nk[k >> 2].ws[q] * w.wv[q]) as f64;
+            self.vol_src1[k] = v.vs1[q] as f64;
+            self.vol_src2[k] = v.vs2[q] as f64;
         }
         for s in &f.sb {
             self.u[s.j] = s.u;
@@ -404,13 +523,34 @@ impl AirwayNetwork {
             let a = f.link_of[j];
             if a >= 0 {
                 let a = a as usize;
-                self.u[j] = f.lub[a + 1] as f64;
-                self.mom[j] = f.lmom[a] as f64;
+                self.u[j] = f.ls[a >> 2].u[a & 3] as f64;
+                self.mom[j] = f.ls[a >> 2].mom[a & 3] as f64;
                 self.l_prev[j] = f.llp[a] as f64;
                 self.branch_area[j] = f.lae[a] as f64;
             }
         }
         self.fast = Some(f);
+    }
+
+    /// Only the flows, for a control step that changes nothing here and reads nothing else (no-op
+    /// unless fast; the other branches' flows are current in the f64 array every sample).
+    pub fn fast_export_flows(&mut self) {
+        let Some(f) = self.fast.as_ref() else { return };
+        for (u, &a) in self.u.iter_mut().zip(&f.link_of) {
+            if a >= 0 {
+                *u = f.ls[a as usize >> 2].u[a as usize & 3] as f64;
+            }
+        }
+    }
+
+    /// Only the pressures (no-op unless fast), for the telemetry.
+    pub fn fast_export_pressures(&mut self) {
+        let Some(f) = self.fast.as_ref() else { return };
+        for k in 0..self.n_nodes {
+            if !self.fixed[k] {
+                self.p[k] = f.p[k] as f64;
+            }
+        }
     }
 
     /// Load the single-precision state from the public f64 arrays (no-op unless fast).
@@ -425,10 +565,13 @@ impl AirwayNetwork {
             f.ast[k] = self.area_step[k] as f32;
             f.amst[k] = self.amin_step[k] as f32;
             f.dxst[k] = self.dx_step[k] as f32;
-            f.wv[k] = self.wall_v[k] as f32;
-            f.wy[k] = self.wall_y[k] as f32;
-            f.vs1[k] = self.vol_src1[k] as f32;
-            f.vs2[k] = self.vol_src2[k] as f32;
+            let q = k & 3;
+            let w = &mut f.ns[k >> 2];
+            w.wv[q] = self.wall_v[k] as f32;
+            w.wy[q] = self.wall_y[k] as f32;
+            let v = &mut f.ls[k >> 2];
+            v.vs1[q] = self.vol_src1[k] as f32;
+            v.vs2[q] = self.vol_src2[k] as f32;
         }
         for s in f.sb.iter_mut() {
             s.u = self.u[s.j];
@@ -439,8 +582,8 @@ impl AirwayNetwork {
             let a = f.link_of[j];
             if a >= 0 {
                 let a = a as usize;
-                f.lub[a + 1] = self.u[j] as f32;
-                f.lmom[a] = self.mom[j] as f32;
+                f.ls[a >> 2].u[a & 3] = self.u[j] as f32;
+                f.ls[a >> 2].mom[a & 3] = self.mom[j] as f32;
                 f.llp[a] = self.l_prev[j] as f32;
             }
         }
@@ -470,29 +613,34 @@ impl AirwayNetwork {
         let glide = f.lean && f.interp;
         if glide {
             // the values the last window ended on (the glides reached them)
-            f.d_bq.copy_from_slice(&f.lbq);
-            f.d_bl.copy_from_slice(&f.lbl);
-            f.d_tc.copy_from_slice(&f.tcs);
-            f.d_sp.copy_from_slice(&f.spill);
-            f.d_kf.copy_from_slice(&f.lkf);
-            f.d_kb.copy_from_slice(&f.lkb);
-            f.d_ws.copy_from_slice(&f.ws);
+            for (i, (l, n)) in f.lk.iter().zip(&f.nk).enumerate() {
+                let at = 4 * i..4 * i + 4;
+                f.d_bq[at.clone()].copy_from_slice(&l.bq);
+                f.d_bl[at.clone()].copy_from_slice(&l.l);
+                f.d_tc[at.clone()].copy_from_slice(&n.tcs);
+                f.d_sp[at.clone()].copy_from_slice(&l.spill);
+                f.d_kf[at.clone()].copy_from_slice(&l.kf);
+                f.d_kb[at.clone()].copy_from_slice(&l.kb);
+                f.d_ws[at].copy_from_slice(&n.ws);
+            }
         }
-        f.geo_nodes(&k);
+        let (sealed, squeezed) = f.geo_nodes(&k);
         f.geo_links(&k);
         // the moving-wall source of nearly closed nodes goes partly to their open neighbours
         if self.enable_volume_source {
-            f.spill[..n].copy_from_slice(&f.raw[..n]);
+            for (l, raw) in f.lk.iter_mut().zip(f.raw.chunks_exact(4)) {
+                l.spill.copy_from_slice(raw);
+            }
+            for i in n..f.np {
+                f.lk[i >> 2].spill[i & 3] = 0.0; // no node there
+            }
             let sq = self.squeeze_area as f32;
-            for i in 0..n {
-                // os2-research: groups of four with no candidate are skipped (exact: the mask is
-                // this test, made by the vector pass)
-                if i & 3 == 0 && f.nsqz[i] | f.nsqz[i + 1] | f.nsqz[i + 2] | f.nsqz[i + 3] == 0 {
-                    continue;
-                }
-                if f.nsqz[i] == 0 {
-                    continue;
-                }
+            // os2-research: only the candidates (exact: the mask is this test, made by the vector pass)
+            let mut i = if squeezed { next_marked(&f.nsqz, 0) } else { n };
+            while i < n {
+                let at = i;
+                i = next_marked(&f.nsqz, at + 1);
+                let i = at;
                 let raw = f.raw[i];
                 let ae = f.am[i];
                 if raw == 0.0 || ae >= sq {
@@ -501,7 +649,7 @@ impl AirwayNetwork {
                 let tt = ae / sq;
                 let keep = tt * tt * (3.0 - 2.0 * tt);
                 let sp = raw * (1.0 - keep);
-                f.spill[i] -= sp;
+                f.lk[i >> 2].spill[i & 3] -= sp;
                 let (s0, s1) = (self.nbr_start[i], self.nbr_start[i + 1]);
                 let open = |m: usize| f.ar[m].min(f.am[m]) >= sq || self.amin_target[m] as f32 >= sq;
                 let n_open = (s0..s1).filter(|&e| open(self.nbr_list[e])).count();
@@ -510,7 +658,7 @@ impl AirwayNetwork {
                     for e in s0..s1 {
                         let m = self.nbr_list[e];
                         if f.ar[m].min(f.am[m]) >= sq || self.amin_target[m] as f32 >= sq {
-                            f.spill[m] += share;
+                            f.lk[m >> 2].spill[m & 3] += share;
                         }
                     }
                 }
@@ -529,6 +677,11 @@ impl AirwayNetwork {
         for sb in f.sb.iter_mut() {
             if sb.port {
                 sb.ap = f64::NAN;
+                let w = sb.slit;
+                sb.cl = RHO * sb.len;
+                sb.cr = if w > 0.0 { 12.0 * MU * sb.len * w * w } else { visc * 2.0 * sqrt(PI) * sb.len };
+                sb.ckin = sb.kin * half_rho;
+                sb.ckex = sb.kex * half_rho;
                 continue;
             }
             let was_open = sb.open;
@@ -573,58 +726,48 @@ impl AirwayNetwork {
                 sb.kb = old[3] + sb.d[3];
             }
             sb.bq = sb.l * self.inv_t + sb.r;
+            sb.rescale(self.energy_safe);
         }
         // junctions: Σ 1/L of the open series branches (the ports add theirs every sample)
-        for v in f.glsum.iter_mut() {
-            *v = 0.0;
+        for &(node, _) in &f.junction_series {
+            f.glsum[node] = 0.0; // the rest never hold anything
         }
-        for &(node, j) in &f.junction_series {
+        for (&(node, j), inv) in f.junction_series.iter().zip(&mut f.junction_inv) {
             let li = f.link_of[j];
             let l = if li >= 0 {
                 let s = li as usize;
-                if f.lopen[s] == 0.0 {
+                let l = &f.lk[s >> 2];
+                if l.open[s & 3] == 0.0 {
                     continue;
                 }
-                f.lbl[s] as f64
+                l.l[s & 3] as f64
             } else {
-                let Some(sb) = f.sb.iter().find(|x| x.j == j) else { continue };
+                let sb = &f.sb[f.sb_of[j] as usize];
                 if !sb.open {
                     continue;
                 }
                 sb.l
             };
-            f.glsum[node] += 1.0 / l;
-        }
-        // the scalar node pass: sealed cells, junction floors, radiating ends
-        let cl = self.closed_area as f32;
-        f.special.clear();
-        let mut i = 0;
-        while i < n {
-            // os2-research: whole groups of simple nodes skipped (the mask is the vector pass's own
-            // test, so the list is the same)
-            if i & 3 == 0 && f.nspec[i] | f.nspec[i + 1] | f.nspec[i + 2] | f.nspec[i + 3] == 0 {
-                i += 4;
-                continue;
+            if l != inv.0 {
+                *inv = (l, 1.0 / l);
             }
-            let ii = i;
-            i += 1;
-            let i = ii;
-            if self.fixed[i] {
-                continue;
-            }
-            if f.plain[i] == 0.0 || f.ar[i] < cl || f.am[i] < cl {
-                f.special.push(i);
-            }
+            f.glsum[node] += inv.1;
         }
         let t = self.t;
+        let cl = self.closed_area as f32;
         for r in 0..self.rad_nodes.len() {
             let old = [f.rad_a[r], f.rad_bi[r], f.rad_h[r], f.rad_g[r]];
             let i = self.rad_nodes[r];
             let a = js_max(f.ar[i] as f64, 1e-4);
-            let lr = (8.0 * RHO) / (3.0 * PI * sqrt(PI * a));
-            let rr = (128.0 * RHO * C_SOUND) / (9.0 * PI * PI * a);
-            f.rad_h[r] = t / (2.0 * lr);
-            f.rad_g[r] = 0.5 / rr;
+            let at = &mut f.rad_at[r];
+            if a != at[0] {
+                let lr = (8.0 * RHO) / (3.0 * PI * sqrt(PI * a));
+                let rr = (128.0 * RHO * C_SOUND) / (9.0 * PI * PI * a);
+                *at = [a, lr, t / (2.0 * lr), 0.5 / rr];
+            }
+            let lr = at[1];
+            f.rad_h[r] = at[2];
+            f.rad_g[r] = at[3];
             if f.lean {
                 // the radiating end's own compliance (the floor applies to junctions only)
                 let c = f.gc[i] as f64;
@@ -663,6 +806,66 @@ impl AirwayNetwork {
                 self.rad_l_prev[r] = lr;
             }
         }
+        // the scalar node pass: sealed cells, junction floors, radiating ends
+        if sealed {
+            f.special.clear();
+            f.special_all = false;
+            // os2-research: simple nodes skipped (the mask is the vector pass's own test, so the
+            // list is the same)
+            let mut next = next_marked(&f.nspec, 0);
+            while next < n {
+                let i = next;
+                next = next_marked(&f.nspec, i + 1);
+                if !self.fixed[i] && (f.plain[i] == 0.0 || f.ar[i] < cl || f.am[i] < cl) {
+                    let s = self.special_node(f, i);
+                    f.special.push(s);
+                }
+            }
+        } else {
+            if !f.special_all {
+                f.special.clear();
+                for i in 0..f.always_special.len() {
+                    let s = self.special_node(f, f.always_special[i]);
+                    f.special.push(s);
+                }
+                f.special_all = true;
+            } else {
+                // the same nodes as last time
+                let mut special = core::mem::take(&mut f.special);
+                for s in special.iter_mut() {
+                    self.special_geometry(f, s);
+                }
+                f.special = special;
+            }
+        }
+    }
+
+    /// Node `k` for the scalar node pass, on the geometry just made.
+    fn special_node(&self, f: &Fast, k: usize) -> Sp {
+        let rr = self.rad_of[k];
+        let mut s = Sp { k, kind: SpKind::Junction, r: rr.max(0) as usize, radiates: rr >= 0, floor: false, lsum: f64::NAN, gc: 0.0, gtc: 0.0, tc: 0.0, num: 0.0, den: 0.0 };
+        self.special_geometry(f, &mut s);
+        s
+    }
+
+    /// What of a special node follows the geometry.
+    #[inline]
+    fn special_geometry(&self, f: &Fast, s: &mut Sp) {
+        let cl = self.closed_area as f32;
+        let k = s.k;
+        s.floor = self.enable_junction_floor && self.is_junction[k];
+        s.lsum = f64::NAN;
+        s.gc = f.gc[k] as f64;
+        s.gtc = f.gtc[k] as f64;
+        s.tc = s.gtc;
+        s.kind = if f.ar[k] < cl || f.am[k] < cl {
+            SpKind::Sealed
+        } else if s.radiates {
+            s.radiator(s.gc, self.inv_t, f.rad_h[s.r], f.rad_g[s.r]);
+            if f.lean && f.rad_bi[s.r] != 0.0 { SpKind::Lean } else { SpKind::Radiating }
+        } else {
+            SpKind::Junction
+        };
     }
 
     /// One sample of the single-precision step.
@@ -679,6 +882,7 @@ impl AirwayNetwork {
                     sb.kf += sb.d[2];
                     sb.kb += sb.d[3];
                     sb.bq = sb.l * self.inv_t + sb.r;
+                    sb.rescale(self.energy_safe);
                 }
             }
             for r in 0..f.rad_a.len() {
@@ -706,32 +910,14 @@ impl AirwayNetwork {
             for &k in &f.junctions {
                 self.inv_lsum[k] = f.glsum[k];
             }
-            for &j in &f.scalar_br {
-                self.psrc[j] = 0.0;
-            }
-            // lpsrc was cleared by the last fused pass (zeroing its written links again is harmless)
             f.clear_lpsrc();
             if !self.noise.is_empty() {
                 self.fast_noise(&mut f);
             }
-            let wall_rad_sum = if LEAN_FUSED {
-                self.fast_scalar_branches(&mut f);
-                let vc = if self.enable_volume_source { self.vol_lp_coef as f32 } else { -1.0 };
-                f.fused(self.inv_t as f32, self.t as f32, vc) as f64
-            } else {
-                // the separate passes, in the plain step's order
-                if self.enable_volume_source {
-                    f.vol_source(self.vol_lp_coef as f32);
-                } else {
-                    f.fs.fill(0.0);
-                }
-                f.links(self.inv_t as f32);
-                f.link_flows();
-                self.fast_scalar_branches(&mut f);
-                let w = f.walls(self.t as f32) as f64;
-                f.nodes();
-                w
-            };
+            let vc = if self.enable_volume_source { Some(self.vol_lp_coef as f32) } else { None };
+            f.links(self.inv_t as f32, vc);
+            self.fast_scalar_branches(&mut f);
+            let wall_rad_sum = f.nodes(self.t as f32) as f64;
             let rad_total = self.fast_special_nodes(&mut f, wall_rad_sum);
             match &f.watch_only {
                 Some(w) => {
@@ -751,30 +937,21 @@ impl AirwayNetwork {
             self.out = out;
             return out;
         }
-        // 1) moving-wall source → flow sums
-        if self.enable_volume_source {
-            f.vol_source(self.vol_lp_coef as f32);
-        } else {
-            f.fs.fill(0.0);
-        }
         for &k in &f.junctions {
             self.inv_lsum[k] = f.glsum[k];
         }
-        // 2) noise → series pressure sources
+        // 1) noise → series pressure sources
         f.clear_lpsrc();
-        for &j in &f.scalar_br {
-            self.psrc[j] = 0.0;
-        }
         if !self.noise.is_empty() {
             self.fast_noise(&mut f);
         }
-        // 3) branches: the links four at a time, then the ports and joints
-        f.links(self.inv_t as f32);
-        f.link_flows();
+        // 2) the moving-wall source into the flow sums, 3) branches: the links four at a time, then
+        // the ports and joints
+        let vc = if self.enable_volume_source { Some(self.vol_lp_coef as f32) } else { None };
+        f.links(self.inv_t as f32, vc);
         self.fast_scalar_branches(&mut f);
         // 4) walls, 5) nodes
-        let wall_rad_sum = f.walls(self.t as f32) as f64;
-        f.nodes();
+        let wall_rad_sum = f.nodes(self.t as f32) as f64;
         let rad_total = self.fast_special_nodes(&mut f, wall_rad_sum);
         match &f.watch_only {
             Some(w) => {
@@ -797,15 +974,22 @@ impl AirwayNetwork {
 
     /// [`AirwayNetwork::compute_noise`] on the fast state.
     fn fast_noise(&mut self, f: &mut Fast) {
-        let scale = self.noise_scale * sqrt(96000.0 / self.fs);
+        if f.noise_k.0 != self.noise_scale {
+            f.noise_k = (self.noise_scale, self.noise_scale * sqrt(96000.0 / self.fs));
+        }
+        let scale = f.noise_k.1;
         let sat = 12000.0 * 12000.0 - RE_CRIT * RE_CRIT;
         for i in 0..self.noise.len() {
+            let na = &mut f.noise_a[i & 7];
             let s = &mut self.noise[i];
             let li = f.link_of[s.src];
-            let (a, u) = if li >= 0 { (f.lae[li as usize] as f64, f.lub[li as usize + 1] as f64) } else { (self.branch_area[s.src], self.u[s.src]) };
+            let (a, u) = if li >= 0 { (f.lae[li as usize] as f64, f.ls[li as usize >> 2].u[li as usize & 3] as f64) } else { (self.branch_area[s.src], self.u[s.src]) };
             let mut amp = 0.0;
             if a > self.closed_area {
-                let re = (u.abs() * 2.0) / (NU * sqrt(PI * a));
+                if a != na.0 {
+                    *na = (a, NU * sqrt(PI * a));
+                }
+                let re = (u.abs() * 2.0) / na.1;
                 if re > RE_CRIT {
                     let x = re * re - RE_CRIT * RE_CRIT;
                     amp = (s.gain * scale * x) / (1.0 + x / sat);
@@ -823,16 +1007,19 @@ impl AirwayNetwork {
             let v = amp * s.lp2;
             let (j, v) = if u >= 0.0 { (s.fwd, v) } else { (s.bwd, -v) };
             let lj = f.link_of[j];
-            if lj >= 0 {
-                f.lpsrc[lj as usize] += v as f32;
-                // room for every link was reserved: no allocation on the audio thread
-                if f.lp_dirty.len() < f.lp_dirty.capacity() {
-                    f.lp_dirty.push(lj as u32);
-                } else {
-                    f.lp_all = true;
-                }
+            let at = if lj >= 0 {
+                f.lk[lj as usize >> 2].psrc[lj as usize & 3] += v as f32;
+                lj as u32
             } else {
-                self.psrc[j] += v;
+                let b = f.sb_of[j] as u32;
+                f.sb[b as usize].psrc += v;
+                b | PSRC_SB
+            };
+            // room for every link was reserved: no allocation on the audio thread
+            if f.lp_dirty.len() < f.lp_dirty.capacity() {
+                f.lp_dirty.push(at);
+            } else {
+                f.lp_all = true;
             }
         }
     }
@@ -843,98 +1030,92 @@ impl AirwayNetwork {
         let inv_t = self.inv_t;
         let closed = self.closed_area;
         let half_rho = 0.5 * RHO;
-        let visc = sqrt((RHO * MU * self.viscous_omega) / 2.0) * self.viscous_scale;
         let symmetric = self.symmetric_kinetic;
         let energy_safe = self.energy_safe;
         let lin_kin = self.approx & APPROX_KINETIC != 0;
         let n = self.n_nodes;
-        let tgt: &mut Vec<f32> = if f.lean && LEAN_FUSED { &mut f.sfs } else { &mut f.fs };
+        // the arrays' places, once: nothing here moves them
+        let (port_area, port_step, branch_area) = (self.port_area.as_mut_ptr(), self.port_area_step.as_ptr(), self.branch_area.as_mut_ptr());
+        let (flow, lsum) = (self.u.as_mut_ptr(), self.inv_lsum.as_mut_ptr());
+        let (p, fs) = (f.p.as_ptr(), f.fs.as_mut_ptr());
         for s in f.sb.iter_mut() {
             let (j, a, b) = (s.j, s.a, s.b);
-            if s.port {
-                // SAFETY (this loop): j is a branch, a and b nodes (finalize checks them)
-                let mut ap = unsafe { *self.port_area.get_unchecked(j) + *self.port_area_step.get_unchecked(j) };
-                if ap < 0.0 {
-                    ap = 0.0;
-                }
-                unsafe {
-                    *self.port_area.get_unchecked_mut(j) = ap;
-                    *self.branch_area.get_unchecked_mut(j) = ap;
-                }
-                if ap < closed {
+            debug_assert!(a < n && b < n && j < self.n_branches);
+            // SAFETY (this loop): j is a branch, a and b nodes (finalize checks them), the network's
+            // arrays hold a value each and the fast step's node arrays n + 4
+            unsafe {
+                if s.port {
+                    let mut ap = *port_area.add(j) + *port_step.add(j);
+                    if ap < 0.0 {
+                        ap = 0.0;
+                    }
+                    *port_area.add(j) = ap;
+                    if ap < closed {
+                        *branch_area.add(j) = ap;
+                        s.u = 0.0;
+                        s.mom = 0.0;
+                        *flow.add(j) = 0.0;
+                        continue;
+                    }
+                    if ap != s.ap {
+                        // a new area or a new geometry: the coefficients again (else last sample's)
+                        *branch_area.add(j) = ap;
+                        let ip = 1.0 / ap;
+                        let mut ll = s.cl * ip;
+                        if s.half {
+                            ll += half_rho * (f.hl[a] as f64 + f.hl[b] as f64);
+                        }
+                        s.l = ll;
+                        let rr = if s.slit > 0.0 { s.cr * ip * ip * ip } else { s.cr * sqrt(ap) * ip * ip };
+                        s.r = rr + s.extra_r;
+                        let ex_f = ip - f.ia[b] as f64;
+                        let ex_b = ip - f.ia[a] as f64;
+                        let kin = s.ckin * ip * ip;
+                        let mut kf = kin + s.ckex * (if ex_f > 0.0 { ex_f * ex_f } else { 0.0 });
+                        let mut kb = kin + s.ckex * (if ex_b > 0.0 { ex_b * ex_b } else { 0.0 });
+                        if symmetric {
+                            let km = if kf > kb { kf } else { kb };
+                            kf = km;
+                            kb = km;
+                        }
+                        s.kf = kf;
+                        s.kb = kb;
+                        s.ap = ap;
+                        s.bq = s.l * inv_t + s.r;
+                        if s.junction {
+                            s.il = 1.0 / s.l;
+                        }
+                        s.rescale(energy_safe);
+                    }
+                } else if !s.open {
                     s.u = 0.0;
                     s.mom = 0.0;
-                    self.u[j] = 0.0;
+                    *flow.add(j) = 0.0;
                     continue;
                 }
-                if ap != s.ap {
-                    // a new area or a new geometry: the coefficients again (else last sample's)
-                    let ip = 1.0 / ap;
-                    let mut ll = RHO * s.len * ip;
-                    if s.half {
-                        ll += half_rho * (f.hl[a] as f64 + f.hl[b] as f64);
-                    }
-                    s.l = ll;
-                    let w = s.slit;
-                    let rr = if w > 0.0 { (12.0 * MU * s.len * w * w) * ip * ip * ip } else { visc * 2.0 * sqrt(PI) * s.len * sqrt(ap) * ip * ip };
-                    s.r = rr + s.extra_r;
-                    let ex_f = ip - f.ia[b] as f64;
-                    let ex_b = ip - f.ia[a] as f64;
-                    let kin = s.kin * half_rho * ip * ip;
-                    let mut kf = kin + s.kex * half_rho * (if ex_f > 0.0 { ex_f * ex_f } else { 0.0 });
-                    let mut kb = kin + s.kex * half_rho * (if ex_b > 0.0 { ex_b * ex_b } else { 0.0 });
-                    if symmetric {
-                        let km = if kf > kb { kf } else { kb };
-                        kf = km;
-                        kb = km;
-                    }
-                    s.kf = kf;
-                    s.kb = kb;
-                    s.ap = ap;
-                    s.bq = s.l * inv_t + s.r;
-                    s.il = 1.0 / s.l;
-                }
-            } else if !s.open {
-                s.u = 0.0;
-                s.mom = 0.0;
-                self.u[j] = 0.0;
-                continue;
-            }
-            let (l, r, kf, kb) = (s.l, s.r, s.kf, s.kb);
-            let m0 = if energy_safe && l < s.lprev { l * s.u } else { s.mom };
-            debug_assert!(a < n && b < n);
-            // SAFETY: a branch's ends are nodes (finalize checks it) and the node arrays hold n + 4
-            let (pa, pb) = unsafe { (*f.p.get_unchecked(a) as f64, *f.p.get_unchecked(b) as f64) };
-            let c = pa - pb + unsafe { *self.psrc.get_unchecked(j) } + m0 * inv_t;
-            let bq = s.bq;
-            debug_assert!(bq == l * inv_t + r);
-            let u = if lin_kin {
-                let up = s.u;
-                let k = if c >= 0.0 { kf } else { kb };
-                c / (bq + k * (if up < 0.0 { -up } else { up }))
-            } else if c >= 0.0 {
-                if kf > 0.0 { (2.0 * c) / (bq + sqrt(bq * bq + 4.0 * kf * c)) } else { c / bq }
-            } else if kb > 0.0 {
-                (2.0 * c) / (bq + sqrt(bq * bq - 4.0 * kb * c))
-            } else {
-                c / bq
-            };
-            s.u = u;
-            s.mom = l * u;
-            s.lprev = l;
-            unsafe {
-                *self.u.get_unchecked_mut(j) = u;
-            }
-            // SAFETY: as above
-            unsafe {
-                *tgt.get_unchecked_mut(a) -= u as f32;
-                *tgt.get_unchecked_mut(b) += u as f32;
-            }
-            if s.port && s.junction {
-                let il = s.il;
-                unsafe {
-                    *self.inv_lsum.get_unchecked_mut(a) += il;
-                    *self.inv_lsum.get_unchecked_mut(b) += il;
+                let (pa, pb) = (*p.add(a) as f64, *p.add(b) as f64);
+                let c = pa - pb + s.psrc + s.mom * inv_t;
+                let (bq, kf, kb) = (s.bq, s.kf, s.kb);
+                debug_assert!(bq == s.l * inv_t + s.r);
+                let u = if lin_kin {
+                    let k = if c >= 0.0 { kf } else { kb };
+                    c / (bq + k * s.u.abs())
+                } else if c >= 0.0 {
+                    if kf > 0.0 { (2.0 * c) / (bq + sqrt(bq * bq + 4.0 * kf * c)) } else { c / bq }
+                } else if kb > 0.0 {
+                    (2.0 * c) / (bq + sqrt(bq * bq - 4.0 * kb * c))
+                } else {
+                    c / bq
+                };
+                s.u = u;
+                s.mom = s.l * u;
+                *flow.add(j) = u;
+                let uf = u as f32;
+                *fs.add(a) -= uf;
+                *fs.add(b) += uf;
+                if s.port && s.junction {
+                    *lsum.add(a) += s.il;
+                    *lsum.add(b) += s.il;
                 }
             }
         }
@@ -947,11 +1128,11 @@ impl AirwayNetwork {
         let inv_t = self.inv_t;
         let t2 = t * t;
         let cl = self.closed_area as f32;
-        let floor = self.enable_junction_floor;
         let mut rad_total = wall_rad_sum;
-        for &k in &f.special {
-            // SAFETY: k is a node
-            if unsafe { *f.ar.get_unchecked(k) < cl || *f.am.get_unchecked(k) < cl } {
+        let mut special = core::mem::take(&mut f.special);
+        for s in special.iter_mut() {
+            let k = s.k;
+            if s.kind == SpKind::Sealed {
                 let rr = self.rad_of[k];
                 if rr >= 0 {
                     f.p[k] *= 0.98;
@@ -979,32 +1160,38 @@ impl AirwayNetwork {
                 continue;
             }
             // os2-research: the same arithmetic without bounds checks (exact). SAFETY: a special
-            // node is a node (k < n, the node arrays hold n + 4) and rad_of[k] indexes the radiators.
+            // node is a node (k < n, the node arrays hold n + 4) and its r indexes the radiators.
             unsafe {
-                let mut c = *f.gc.get_unchecked(k) as f64;
-                let mut tc = *f.gtc.get_unchecked(k) as f64;
-                if *self.is_junction.get_unchecked(k) && floor {
-                    let c_min = (t2 * *self.inv_lsum.get_unchecked(k)) / 2.4;
-                    if c < c_min {
-                        c = c_min;
-                        tc = t / c;
+                if s.floor {
+                    let lsum = *self.inv_lsum.get_unchecked(k);
+                    if lsum != s.lsum {
+                        // the ports at this junction moved, or a new geometry
+                        s.lsum = lsum;
+                        let c_min = (t2 * lsum) / 2.4;
+                        let (mut c, mut tc) = (s.gc, s.gtc);
+                        if c < c_min {
+                            c = c_min;
+                            tc = t / c;
+                        }
+                        s.tc = tc;
+                        if s.kind != SpKind::Junction {
+                            s.radiator(c, inv_t, *f.rad_h.get_unchecked(s.r), *f.rad_g.get_unchecked(s.r));
+                        }
                     }
                 }
-                let r = *self.rad_of.get_unchecked(k);
                 let pk = f.p.get_unchecked_mut(k);
                 let fsk = *f.fs.get_unchecked(k) as f64;
-                if r < 0 {
-                    *pk = (*pk as f64 + tc * fsk) as f32;
+                let p_old = *pk as f64;
+                if s.kind == SpKind::Junction {
+                    *pk = (p_old + s.tc * fsk) as f32;
                 } else {
-                    let r = r as usize;
+                    let r = s.r;
                     let (h, g) = (*f.rad_h.get_unchecked(r), *f.rad_g.get_unchecked(r));
-                    let p_old = *pk as f64;
                     let ul_prev = *self.rad_ul.get_unchecked(r);
-                    let bi = *f.rad_bi.get_unchecked(r);
-                    let p_new = if f.lean && bi != 0.0 {
-                        (p_old * *f.rad_a.get_unchecked(r) + fsk - ul_prev) * bi
+                    let p_new = if s.kind == SpKind::Lean {
+                        (p_old * *f.rad_a.get_unchecked(r) + fsk - ul_prev) * *f.rad_bi.get_unchecked(r)
                     } else {
-                        (p_old * (c * inv_t - 0.5 * h - g) + fsk - ul_prev) / (c * inv_t + 0.5 * h + g)
+                        (p_old * s.num + fsk - ul_prev) / s.den
                     };
                     *pk = p_new as f32;
                     let ul = ul_prev + h * (p_old + p_new);
@@ -1015,8 +1202,28 @@ impl AirwayNetwork {
                 }
             }
         }
+        f.special = special;
         rad_total
     }
+}
+
+/// The first node slot at or after `i` whose mask is set (the masks' length when there is none).
+/// Whole groups of four with none are passed over at once. (MPC port.)
+#[inline]
+fn next_marked(mask: &[u32], mut i: usize) -> usize {
+    while i & 3 != 0 {
+        if i >= mask.len() || mask[i] != 0 {
+            return i;
+        }
+        i += 1;
+    }
+    for g in mask[i.min(mask.len())..].chunks_exact(4) {
+        if g[0] | g[1] | g[2] | g[3] != 0 {
+            return i + if g[0] != 0 { 0 } else if g[1] != 0 { 1 } else if g[2] != 0 { 2 } else { 3 };
+        }
+        i += 4;
+    }
+    i
 }
 
 // ---------------------------------------------------------------- the vector loops
@@ -1027,15 +1234,24 @@ impl AirwayNetwork {
 // values stay zero.
 
 impl Fast {
-    /// `lpsrc` back to zero: the links the noise wrote last sample (all of it after an overflow)
+    /// `psrc` back to zero: the links the noise wrote last sample (all of it after an overflow)
     #[inline]
     fn clear_lpsrc(&mut self) {
         if self.lp_all {
-            self.lpsrc.fill(0.0);
+            for l in &mut self.lk {
+                l.psrc = [0.0; 4];
+            }
+            for b in &mut self.sb {
+                b.psrc = 0.0;
+            }
             self.lp_all = false;
         } else {
             for &j in &self.lp_dirty {
-                self.lpsrc[j as usize] = 0.0;
+                if j & PSRC_SB != 0 {
+                    self.sb[(j & !PSRC_SB) as usize].psrc = 0.0;
+                } else {
+                    self.lk[j as usize >> 2].psrc[j as usize & 3] = 0.0;
+                }
             }
         }
         self.lp_dirty.clear();
@@ -1044,7 +1260,10 @@ impl Fast {
 
 #[cfg(not(all(target_arch = "arm", feature = "neon")))]
 impl Fast {
-    fn geo_nodes(&mut self, k: &GeoK) {
+    /// Whether an ordinary node is sealed, and whether a nearly closed one moves air (the scalar
+    /// passes then look which).
+    fn geo_nodes(&mut self, k: &GeoK) -> (bool, bool) {
+        let (mut sealed, mut squeezed) = (false, false);
         for i in 0..self.np {
             let a = (self.ar[i] + self.ast[i] * k.gf).max(0.0);
             self.ar[i] = a;
@@ -1062,16 +1281,20 @@ impl Fast {
             self.raw[i] = (self.vol[i] - v) * k.inv_tg;
             self.vol[i] = v;
             let s = if a > k.min_a { sa } else { k.sq_min };
-            self.ws[i] = self.wmask[i] * self.perim[i] * s * d;
+            let nk = &mut self.nk[i >> 2];
+            nk.ws[i & 3] = self.wmask[i] * self.perim[i] * s * d;
             let c = v * k.inv_rc2;
             self.gc[i] = c;
             let tc = k.t * (1.0 / c);
             self.gtc[i] = tc;
             let simple = self.plain[i] != 0.0 && a >= k.cl && m >= k.cl;
-            self.tcs[i] = if simple { tc } else { 0.0 };
+            nk.tcs[i & 3] = if simple { tc } else { 0.0 };
             self.nspec[i] = if simple { 0 } else { u32::MAX };
             self.nsqz[i] = if !(self.raw[i] == 0.0 || m >= k.sq) { u32::MAX } else { 0 };
+            sealed |= self.plain[i] != 0.0 && !simple;
+            squeezed |= self.nsqz[i] != 0;
         }
+        (sealed, squeezed)
     }
 
     fn geo_links(&mut self, k: &GeoK) {
@@ -1080,12 +1303,13 @@ impl Fast {
             let ae = ma.min(mb);
             self.lae[i] = ae;
             let open = self.islink[i] != 0.0 && aa.min(ab) >= k.cl && ae >= k.cl;
+            let (lk, ls, q) = (&mut self.lk[i >> 2], &mut self.ls[i >> 2], i & 3);
             if !open {
-                self.lopen[i] = 0.0;
-                self.lbl[i] = 0.0;
-                self.lbq[i] = 1.0;
-                self.lkf[i] = 0.0;
-                self.lkb[i] = 0.0;
+                lk.open[q] = 0.0;
+                lk.l[q] = 0.0;
+                lk.bq[q] = 1.0;
+                lk.kf[q] = 0.0;
+                lk.kb[q] = 0.0;
                 continue;
             }
             let l = k.hrho * (self.hl[i] + self.hl[i + 1]);
@@ -1101,93 +1325,52 @@ impl Fast {
                 kb = km;
             }
             if k.energy_safe && l < self.llp[i] {
-                self.lmom[i] = l * self.lub[i + 1];
+                ls.mom[q] = l * ls.u[q];
             }
             self.llp[i] = l;
-            self.lopen[i] = 1.0;
-            self.lbl[i] = l;
-            self.lbq[i] = l * k.inv_t + r;
-            self.lkf[i] = kf;
-            self.lkb[i] = kb;
+            lk.open[q] = 1.0;
+            lk.l[q] = l;
+            lk.bq[q] = l * k.inv_t + r;
+            lk.kf[q] = kf;
+            lk.kb[q] = kb;
         }
     }
 
-    fn vol_source(&mut self, c: f32) {
+    /// The links, after the moving-wall source's low-passes (`vc`: their coefficient), and each
+    /// node's flow sum: its source plus the flow of the link before it minus its own link's.
+    fn links(&mut self, inv_t: f32, vc: Option<f32>) {
+        let mut before = 0.0;
         for i in 0..self.np {
-            self.vs1[i] += c * (self.spill[i] - self.vs1[i]);
-            self.vs2[i] += c * (self.vs1[i] - self.vs2[i]);
-            self.fs[i] = self.vs2[i];
-        }
-    }
-
-    fn links(&mut self, inv_t: f32) {
-        for i in 0..self.np {
-            let c = self.p[i] - self.p[i + 1] + self.lpsrc[i] + self.lmom[i] * inv_t;
-            let kk = if c >= 0.0 { self.lkf[i] } else { self.lkb[i] };
-            let den = self.lbq[i] + kk * self.lub[i + 1].abs();
-            let u = c * (1.0 / den) * self.lopen[i];
-            self.lub[i + 1] = u;
-            self.lmom[i] = self.lbl[i] * u;
-        }
-    }
-
-    fn link_flows(&mut self) {
-        for i in 0..self.np {
-            self.fs[i] += self.lub[i] - self.lub[i + 1];
-        }
-    }
-
-    fn walls(&mut self, t: f32) -> f32 {
-        let mut acc = 0.0f32;
-        for i in 0..self.np {
-            let v = (self.wn[i] * self.wv[i] + self.p[i] - self.wk[i] * self.wy[i]) * self.winv[i];
-            self.wv[i] = v;
-            self.wy[i] += t * v;
-            let uw = self.ws[i] * v;
-            self.fs[i] -= uw;
-            acc += uw * self.wrad[i];
-        }
-        acc
-    }
-
-    fn nodes(&mut self) {
-        for i in 0..self.np {
-            self.p[i] += self.tcs[i] * self.fs[i];
-        }
-    }
-
-    /// os2-research, the lean step: the moving-wall source (vc < 0: off), the links, the flow
-    /// sums with the scalar branches' (which it clears, with the noise's link sources), the walls
-    /// and the nodes in one pass. Returns the walls' radiated flow.
-    fn fused(&mut self, inv_t: f32, t: f32, vc: f32) -> f32 {
-        let mut acc = 0.0f32;
-        let mut uprev = 0.0f32; // lub[0]
-        for i in 0..self.np {
-            let mut fsum = self.sfs[i];
-            self.sfs[i] = 0.0;
-            if vc >= 0.0 {
-                self.vs1[i] += vc * (self.spill[i] - self.vs1[i]);
-                self.vs2[i] += vc * (self.vs1[i] - self.vs2[i]);
-                fsum += self.vs2[i];
+            let (k, s, q) = (&self.lk[i >> 2], &mut self.ls[i >> 2], i & 3);
+            let mut fs = 0.0;
+            if let Some(c) = vc {
+                s.vs1[q] += c * (k.spill[q] - s.vs1[q]);
+                s.vs2[q] += c * (s.vs1[q] - s.vs2[q]);
+                fs = s.vs2[q];
             }
-            let p0 = self.p[i];
-            let c = p0 - self.p[i + 1] + self.lpsrc[i] + self.lmom[i] * inv_t;
-            self.lpsrc[i] = 0.0;
-            let kk = if c >= 0.0 { self.lkf[i] } else { self.lkb[i] };
-            let den = self.lbq[i] + kk * self.lub[i + 1].abs();
-            let u = c * (1.0 / den) * self.lopen[i];
-            self.lub[i + 1] = u;
-            self.lmom[i] = self.lbl[i] * u;
-            fsum += uprev - u;
-            uprev = u;
-            let v = (self.wn[i] * self.wv[i] + p0 - self.wk[i] * self.wy[i]) * self.winv[i];
-            self.wv[i] = v;
-            self.wy[i] += t * v;
-            let uw = self.ws[i] * v;
-            fsum -= uw;
-            acc += uw * self.wrad[i];
-            self.fs[i] = fsum;
-            self.p[i] = p0 + self.tcs[i] * fsum;
+            let c = self.p[i] - self.p[i + 1] + k.psrc[q] + s.mom[q] * inv_t;
+            let kk = if c >= 0.0 { k.kf[q] } else { k.kb[q] };
+            let den = k.bq[q] + kk * s.u[q].abs();
+            let u = c * (1.0 / den) * k.open[q];
+            s.u[q] = u;
+            s.mom[q] = k.l[q] * u;
+            self.fs[i] = fs + (before - u);
+            before = u;
+        }
+    }
+
+    /// The walls, then the ordinary nodes. Returns the walls' radiated flow.
+    fn nodes(&mut self, t: f32) -> f32 {
+        let mut acc = 0.0f32;
+        for i in 0..self.np {
+            let (k, s, q) = (&self.nk[i >> 2], &mut self.ns[i >> 2], i & 3);
+            let v = (k.wn[q] * s.wv[q] + self.p[i] - k.wk[q] * s.wy[q]) * k.winv[q];
+            s.wv[q] = v;
+            s.wy[q] += t * v;
+            let uw = k.ws[q] * v;
+            self.fs[i] -= uw;
+            acc += uw * k.wrad[q];
+            self.p[i] += k.tcs[q] * self.fs[i];
         }
         acc
     }
@@ -1200,7 +1383,8 @@ impl Fast {
         let ig = 1.0 / steps;
         let m = self.gmask;
         for i in 0..self.np {
-            let (ol, nl) = (self.d_bl[i], self.lbl[i]);
+            let (lk, ls, nk, q) = (&mut self.lk[i >> 2], &mut self.ls[i >> 2], &mut self.nk[i >> 2], i & 3);
+            let (ol, nl) = (self.d_bl[i], lk.l[q]);
             let link = ol != 0.0 && nl != 0.0;
             let lin = |d: &mut f32, v: &mut f32, on: bool| {
                 if on {
@@ -1210,16 +1394,16 @@ impl Fast {
                     *d = 0.0;
                 }
             };
-            lin(&mut self.d_bq[i], &mut self.lbq[i], link && m & 1 != 0);
-            lin(&mut self.d_bl[i], &mut self.lbl[i], link && m & 1 != 0);
-            lin(&mut self.d_kf[i], &mut self.lkf[i], link && m & 2 != 0);
-            lin(&mut self.d_kb[i], &mut self.lkb[i], link && m & 2 != 0);
-            let (ot, nt) = (self.d_tc[i], self.tcs[i]);
-            lin(&mut self.d_tc[i], &mut self.tcs[i], ot != 0.0 && nt != 0.0 && m & 4 != 0);
-            lin(&mut self.d_sp[i], &mut self.spill[i], m & 8 != 0);
-            lin(&mut self.d_ws[i], &mut self.ws[i], m & 16 != 0);
+            lin(&mut self.d_bq[i], &mut lk.bq[q], link && m & 1 != 0);
+            lin(&mut self.d_bl[i], &mut lk.l[q], link && m & 1 != 0);
+            lin(&mut self.d_kf[i], &mut lk.kf[q], link && m & 2 != 0);
+            lin(&mut self.d_kb[i], &mut lk.kb[q], link && m & 2 != 0);
+            let (ot, nt) = (self.d_tc[i], nk.tcs[q]);
+            lin(&mut self.d_tc[i], &mut nk.tcs[q], ot != 0.0 && nt != 0.0 && m & 4 != 0);
+            lin(&mut self.d_sp[i], &mut lk.spill[q], m & 8 != 0);
+            lin(&mut self.d_ws[i], &mut nk.ws[q], m & 16 != 0);
             if es && self.d_bl[i] < 0.0 {
-                self.lmom[i] = self.lbl[i] * self.lub[i + 1];
+                ls.mom[q] = lk.l[q] * ls.u[q];
             }
         }
     }
@@ -1228,27 +1412,20 @@ impl Fast {
     /// the flow (the energy-safe rescale the geometry update does)
     fn glide_step(&mut self, es: bool) {
         for i in 0..self.np {
-            self.lbq[i] += self.d_bq[i];
-            self.lbl[i] += self.d_bl[i];
-            self.lkf[i] += self.d_kf[i];
-            self.lkb[i] += self.d_kb[i];
-            self.tcs[i] += self.d_tc[i];
-            self.spill[i] += self.d_sp[i];
-            self.ws[i] += self.d_ws[i];
+            let (lk, ls, nk, q) = (&mut self.lk[i >> 2], &mut self.ls[i >> 2], &mut self.nk[i >> 2], i & 3);
+            lk.bq[q] += self.d_bq[i];
+            lk.l[q] += self.d_bl[i];
+            lk.kf[q] += self.d_kf[i];
+            lk.kb[q] += self.d_kb[i];
+            nk.tcs[q] += self.d_tc[i];
+            lk.spill[q] += self.d_sp[i];
+            nk.ws[q] += self.d_ws[i];
             if es && self.d_bl[i] < 0.0 {
-                self.lmom[i] = self.lbl[i] * self.lub[i + 1];
+                ls.mom[q] = lk.l[q] * ls.u[q];
             }
         }
     }
 }
-
-/// os2-research: the lean step's one fused vector pass (false: the plain step's separate passes, which counted
-/// about 110 instructions per frame fewer at 2x on arm32: the fused loop's ~25 streams cost an address add each)
-const LEAN_FUSED: bool = false;
-
-/// os2-research: the lean links' divide with two Newton steps (false: one)
-#[cfg(all(target_arch = "arm", feature = "neon"))]
-const LEAN_TWO_NEWTON: bool = false;
 
 #[cfg(all(target_arch = "arm", feature = "neon"))]
 mod neon {
@@ -1277,13 +1454,38 @@ mod neon {
     }
 }
 
+/// Four values at a pointer that moves past them.
+#[cfg(all(target_arch = "arm", feature = "neon"))]
+mod walk {
+    use core::arch::arm::*;
+
+    #[inline(always)]
+    pub unsafe fn ld(p: &mut *const f32) -> float32x4_t {
+        unsafe {
+            let v = vld1q_f32(*p);
+            *p = p.add(4);
+            v
+        }
+    }
+
+    #[inline(always)]
+    pub unsafe fn st(p: &mut *mut f32, v: float32x4_t) {
+        unsafe {
+            vst1q_f32(*p, v);
+            *p = p.add(4);
+        }
+    }
+}
+
 #[cfg(all(target_arch = "arm", feature = "neon"))]
 impl Fast {
-    // SAFETY (every loop): i + 4 <= np, the node arrays hold np + 4 values and lub np + 5, so
-    // the loads at i + 1 stay inside them.
-    fn geo_nodes(&mut self, k: &GeoK) {
+    // SAFETY (every loop): i + 4 <= np, and the node arrays hold np + 4 values, so the loads at
+    // i + 1 stay inside them; i / 4 is a group.
+    /// See the scalar version.
+    fn geo_nodes(&mut self, k: &GeoK) -> (bool, bool) {
         use core::arch::arm::*;
         unsafe {
+            let (mut sealed, mut squeezed) = (vdupq_n_u32(0), vdupq_n_u32(0));
             let z = vdupq_n_f32(0.0);
             let gf = vdupq_n_f32(k.gf);
             let (tiny, min_a, sq_min, cl) = (vdupq_n_f32(1e-6), vdupq_n_f32(k.min_a), vdupq_n_f32(k.sq_min), vdupq_n_f32(k.cl));
@@ -1291,10 +1493,11 @@ impl Fast {
             let (ar, am, dxa, vol) = (self.ar.as_mut_ptr(), self.am.as_mut_ptr(), self.dxa.as_mut_ptr(), self.vol.as_mut_ptr());
             let (ast, amst, dxst) = (self.ast.as_ptr(), self.amst.as_ptr(), self.dxst.as_ptr());
             let (iap, iamp, hl, hr, raw) = (self.ia.as_mut_ptr(), self.iam.as_mut_ptr(), self.hl.as_mut_ptr(), self.hr.as_mut_ptr(), self.raw.as_mut_ptr());
-            let (ws, gc, gtc, tcs) = (self.ws.as_mut_ptr(), self.gc.as_mut_ptr(), self.gtc.as_mut_ptr(), self.tcs.as_mut_ptr());
+            let (gc, gtc, nk) = (self.gc.as_mut_ptr(), self.gtc.as_mut_ptr(), self.nk.as_mut_ptr());
             let (wmask, perim, viscf, plain) = (self.wmask.as_ptr(), self.perim.as_ptr(), self.viscf.as_ptr(), self.plain.as_ptr());
             let (nspec, nsqz, sqv) = (self.nspec.as_mut_ptr(), self.nsqz.as_mut_ptr(), vdupq_n_f32(k.sq));
             for i in (0..self.np).step_by(4) {
+                let nk = &mut *nk.add(i / 4);
                 let a = vmaxq_f32(vmlaq_f32(vld1q_f32(ar.add(i)), vld1q_f32(ast.add(i)), gf), z);
                 vst1q_f32(ar.add(i), a);
                 let m = vminq_f32(vmaxq_f32(vmlaq_f32(vld1q_f32(am.add(i)), vld1q_f32(amst.add(i)), gf), z), a);
@@ -1313,17 +1516,23 @@ impl Fast {
                 vst1q_f32(raw.add(i), rawv);
                 vst1q_f32(vol.add(i), v);
                 let s = vbslq_f32(vcgtq_f32(a, min_a), sa, sq_min);
-                vst1q_f32(ws.add(i), vmulq_f32(vmulq_f32(vld1q_f32(wmask.add(i)), pd), s));
+                vst1q_f32(nk.ws.as_mut_ptr(), vmulq_f32(vmulq_f32(vld1q_f32(wmask.add(i)), pd), s));
                 let c = vmulq_f32(v, inv_rc2);
                 vst1q_f32(gc.add(i), c);
                 let tc = vmulq_f32(t, neon::recip(c));
                 vst1q_f32(gtc.add(i), tc);
-                let simple = vandq_u32(vandq_u32(vcgtq_f32(vld1q_f32(plain.add(i)), z), vcgeq_f32(a, cl)), vcgeq_f32(m, cl));
-                vst1q_f32(tcs.add(i), vbslq_f32(simple, tc, z));
+                let ordinary = vcgtq_f32(vld1q_f32(plain.add(i)), z);
+                let simple = vandq_u32(vandq_u32(ordinary, vcgeq_f32(a, cl)), vcgeq_f32(m, cl));
+                sealed = vorrq_u32(sealed, vbicq_u32(ordinary, simple));
+                vst1q_f32(nk.tcs.as_mut_ptr(), vbslq_f32(simple, tc, z));
                 vst1q_u32(nspec.add(i), vmvnq_u32(simple));
                 // not (raw == 0 or amin >= squeeze area): the spill pass's own test, NaN included
-                vst1q_u32(nsqz.add(i), vmvnq_u32(vorrq_u32(vceqq_f32(rawv, z), vcgeq_f32(m, sqv))));
+                let moves = vmvnq_u32(vorrq_u32(vceqq_f32(rawv, z), vcgeq_f32(m, sqv)));
+                vst1q_u32(nsqz.add(i), moves);
+                squeezed = vorrq_u32(squeezed, moves);
             }
+            let any = |v: uint32x4_t| vget_lane_u64::<0>(vreinterpret_u64_u32(vorr_u32(vget_low_u32(v), vget_high_u32(v)))) != 0;
+            (any(sealed), any(squeezed))
         }
     }
 
@@ -1335,9 +1544,9 @@ impl Fast {
             let tenth = vdupq_n_f32(0.1);
             let (cl, hrho, hvisc, inv_t) = (vdupq_n_f32(k.cl), vdupq_n_f32(k.hrho), vdupq_n_f32(k.hvisc), vdupq_n_f32(k.inv_t));
             let (ar, am, iap, iamp, hl, hr, islink) = (self.ar.as_ptr(), self.am.as_ptr(), self.ia.as_ptr(), self.iam.as_ptr(), self.hl.as_ptr(), self.hr.as_ptr(), self.islink.as_ptr());
-            let (lae, llp, lmom, lub) = (self.lae.as_mut_ptr(), self.llp.as_mut_ptr(), self.lmom.as_mut_ptr(), self.lub.as_ptr());
-            let (lopen, lbl, lbq, lkf, lkb) = (self.lopen.as_mut_ptr(), self.lbl.as_mut_ptr(), self.lbq.as_mut_ptr(), self.lkf.as_mut_ptr(), self.lkb.as_mut_ptr());
+            let (lae, llp, lk, ls) = (self.lae.as_mut_ptr(), self.llp.as_mut_ptr(), self.lk.as_mut_ptr(), self.ls.as_mut_ptr());
             for i in (0..self.np).step_by(4) {
+                let (lk, ls) = (&mut *lk.add(i / 4), &mut *ls.add(i / 4));
                 let (aa, ab, ma, mb) = (vld1q_f32(ar.add(i)), vld1q_f32(ar.add(i + 1)), vld1q_f32(am.add(i)), vld1q_f32(am.add(i + 1)));
                 let ae = vminq_f32(ma, mb);
                 vst1q_f32(lae.add(i), ae);
@@ -1356,82 +1565,101 @@ impl Fast {
                 }
                 if k.energy_safe {
                     let grow = vandq_u32(open, vcltq_f32(l, vld1q_f32(llp.add(i))));
-                    let m0 = vld1q_f32(lmom.add(i));
-                    vst1q_f32(lmom.add(i), vbslq_f32(grow, vmulq_f32(l, vld1q_f32(lub.add(i + 1))), m0));
+                    let m0 = vld1q_f32(ls.mom.as_ptr());
+                    vst1q_f32(ls.mom.as_mut_ptr(), vbslq_f32(grow, vmulq_f32(l, vld1q_f32(ls.u.as_ptr())), m0));
                 }
                 vst1q_f32(llp.add(i), vbslq_f32(open, l, vld1q_f32(llp.add(i))));
-                vst1q_f32(lopen.add(i), vbslq_f32(open, one, z));
-                vst1q_f32(lbl.add(i), vbslq_f32(open, l, z));
-                vst1q_f32(lbq.add(i), vbslq_f32(open, vmlaq_f32(r, l, inv_t), one));
-                vst1q_f32(lkf.add(i), vbslq_f32(open, kf, z));
-                vst1q_f32(lkb.add(i), vbslq_f32(open, kb, z));
+                vst1q_f32(lk.kf.as_mut_ptr(), vbslq_f32(open, kf, z));
+                vst1q_f32(lk.kb.as_mut_ptr(), vbslq_f32(open, kb, z));
+                vst1q_f32(lk.bq.as_mut_ptr(), vbslq_f32(open, vmlaq_f32(r, l, inv_t), one));
+                vst1q_f32(lk.open.as_mut_ptr(), vbslq_f32(open, one, z));
+                vst1q_f32(lk.l.as_mut_ptr(), vbslq_f32(open, l, z));
             }
         }
     }
 
-    fn vol_source(&mut self, c: f32) {
-        use core::arch::arm::*;
+    /// See the scalar version.
+    fn links(&mut self, inv_t: f32, vc: Option<f32>) {
+        // SAFETY: NEON is there (the feature)
         unsafe {
-            let cv = vdupq_n_f32(c);
-            let (sp, s1, s2, fs) = (self.spill.as_ptr(), self.vs1.as_mut_ptr(), self.vs2.as_mut_ptr(), self.fs.as_mut_ptr());
-            for i in (0..self.np).step_by(4) {
-                let a = vld1q_f32(s1.add(i));
-                let a = vmlaq_f32(a, cv, vsubq_f32(vld1q_f32(sp.add(i)), a));
-                vst1q_f32(s1.add(i), a);
-                let b = vld1q_f32(s2.add(i));
-                let b = vmlaq_f32(b, cv, vsubq_f32(a, b));
-                vst1q_f32(s2.add(i), b);
-                vst1q_f32(fs.add(i), b);
+            match vc {
+                Some(c) => self.links_v::<true>(inv_t, c),
+                None => self.links_v::<false>(inv_t, 0.0),
             }
         }
     }
 
-    fn links(&mut self, inv_t: f32) {
+    #[inline(always)]
+    unsafe fn links_v<const VOL: bool>(&mut self, inv_t: f32, vc: f32) {
         use core::arch::arm::*;
+        // SAFETY: np / 4 groups in each, and the groups and the node arrays hold one more
         unsafe {
-            let it = vdupq_n_f32(inv_t);
-            let zero = vdupq_n_f32(0.0);
-            let (p, ps, m, ub) = (self.p.as_ptr(), self.lpsrc.as_ptr(), self.lmom.as_mut_ptr(), self.lub.as_mut_ptr());
-            let (kf, kb, bq, bl, op) = (self.lkf.as_ptr(), self.lkb.as_ptr(), self.lbq.as_ptr(), self.lbl.as_ptr(), self.lopen.as_ptr());
-            for i in (0..self.np).step_by(4) {
-                let dp = vsubq_f32(vld1q_f32(p.add(i)), vld1q_f32(p.add(i + 1)));
-                let c = vmlaq_f32(vaddq_f32(dp, vld1q_f32(ps.add(i))), vld1q_f32(m.add(i)), it);
-                let kk = vbslq_f32(vcgeq_f32(c, zero), vld1q_f32(kf.add(i)), vld1q_f32(kb.add(i)));
-                let den = vmlaq_f32(vld1q_f32(bq.add(i)), kk, vabsq_f32(vld1q_f32(ub.add(i + 1))));
-                let u = vmulq_f32(vmulq_f32(c, neon::recip(den)), vld1q_f32(op.add(i)));
-                vst1q_f32(ub.add(i + 1), u);
-                vst1q_f32(m.add(i), vmulq_f32(vld1q_f32(bl.add(i)), u));
+            let (it, cv, zero) = (vdupq_n_f32(inv_t), vdupq_n_f32(vc), vdupq_n_f32(0.0));
+            let mut k = self.lk.as_ptr() as *const f32;
+            let mut s = self.ls.as_ptr() as *const f32;
+            let mut w = self.ls.as_mut_ptr() as *mut f32;
+            let mut p = self.p.as_ptr();
+            let mut fp = self.fs.as_mut_ptr();
+            let mut p0 = walk::ld(&mut p);
+            let mut before = zero; // lane 3: the flow of the link before this group's
+            for _ in 0..self.np / 4 {
+                let (a, b) = (walk::ld(&mut s), walk::ld(&mut s));
+                let sp = walk::ld(&mut k);
+                let (a, b) = if VOL {
+                    let a = vmlaq_f32(a, cv, vsubq_f32(sp, a));
+                    (a, vmlaq_f32(b, cv, vsubq_f32(a, b)))
+                } else {
+                    (a, b)
+                };
+                walk::st(&mut w, a);
+                walk::st(&mut w, b);
+                let p1 = walk::ld(&mut p);
+                let dp = vsubq_f32(p0, vextq_f32::<1>(p0, p1));
+                p0 = p1;
+                let ps = walk::ld(&mut k);
+                let c = vmlaq_f32(vaddq_f32(dp, ps), walk::ld(&mut s), it);
+                let (kf, kb) = (walk::ld(&mut k), walk::ld(&mut k));
+                let kk = vbslq_f32(vcgeq_f32(c, zero), kf, kb);
+                let bq = walk::ld(&mut k);
+                let den = vmlaq_f32(bq, kk, vabsq_f32(walk::ld(&mut s)));
+                let open = walk::ld(&mut k);
+                let u = vmulq_f32(vmulq_f32(c, neon::recip(den)), open);
+                let l = walk::ld(&mut k);
+                walk::st(&mut w, vmulq_f32(l, u));
+                walk::st(&mut w, u);
+                let d = vsubq_f32(vextq_f32::<3>(before, u), u);
+                before = u;
+                walk::st(&mut fp, vaddq_f32(if VOL { b } else { zero }, d));
             }
         }
     }
 
-    fn link_flows(&mut self) {
+    /// See the scalar version.
+    fn nodes(&mut self, t: f32) -> f32 {
         use core::arch::arm::*;
-        unsafe {
-            let (ub, fs) = (self.lub.as_ptr(), self.fs.as_mut_ptr());
-            for i in (0..self.np).step_by(4) {
-                let d = vsubq_f32(vld1q_f32(ub.add(i)), vld1q_f32(ub.add(i + 1)));
-                vst1q_f32(fs.add(i), vaddq_f32(vld1q_f32(fs.add(i)), d));
-            }
-        }
-    }
-
-    fn walls(&mut self, t: f32) -> f32 {
-        use core::arch::arm::*;
+        // SAFETY: np / 4 groups in each
         unsafe {
             let tv = vdupq_n_f32(t);
             let mut acc = vdupq_n_f32(0.0);
-            let (p, wv, wy, fs) = (self.p.as_ptr(), self.wv.as_mut_ptr(), self.wy.as_mut_ptr(), self.fs.as_mut_ptr());
-            let (wn, wk, wi, ws, wr) = (self.wn.as_ptr(), self.wk.as_ptr(), self.winv.as_ptr(), self.ws.as_ptr(), self.wrad.as_ptr());
-            for i in (0..self.np).step_by(4) {
-                let y = vld1q_f32(wy.add(i));
-                let num = vmlsq_f32(vmlaq_f32(vld1q_f32(p.add(i)), vld1q_f32(wn.add(i)), vld1q_f32(wv.add(i))), vld1q_f32(wk.add(i)), y);
-                let v = vmulq_f32(num, vld1q_f32(wi.add(i)));
-                vst1q_f32(wv.add(i), v);
-                vst1q_f32(wy.add(i), vmlaq_f32(y, tv, v));
-                let uw = vmulq_f32(vld1q_f32(ws.add(i)), v);
-                vst1q_f32(fs.add(i), vsubq_f32(vld1q_f32(fs.add(i)), uw));
-                acc = vmlaq_f32(acc, uw, vld1q_f32(wr.add(i)));
+            let mut k = self.nk.as_ptr() as *const f32;
+            let mut s = self.ns.as_ptr() as *const f32;
+            let mut w = self.ns.as_mut_ptr() as *mut f32;
+            let (mut p, mut f) = (self.p.as_mut_ptr(), self.fs.as_mut_ptr());
+            for _ in 0..self.np / 4 {
+                let p0 = vld1q_f32(p);
+                let wn = walk::ld(&mut k);
+                let num = vmlaq_f32(p0, wn, walk::ld(&mut s));
+                let y = walk::ld(&mut s);
+                let wk = walk::ld(&mut k);
+                let num = vmlsq_f32(num, wk, y);
+                let v = vmulq_f32(num, walk::ld(&mut k));
+                walk::st(&mut w, v);
+                walk::st(&mut w, vmlaq_f32(y, tv, v));
+                let uw = vmulq_f32(walk::ld(&mut k), v);
+                let fs = vsubq_f32(vld1q_f32(f), uw);
+                walk::st(&mut f, fs);
+                acc = vmlaq_f32(acc, uw, walk::ld(&mut k));
+                walk::st(&mut p, vmlaq_f32(p0, walk::ld(&mut k), fs));
             }
             let s = vadd_f32(vget_low_f32(acc), vget_high_f32(acc));
             vget_lane_f32::<0>(s) + vget_lane_f32::<1>(s)
@@ -1458,7 +1686,7 @@ impl Fast {
             macro_rules! lin {
                 ($d:expr, $v:expr, $on:expr, $i:expr) => {{
                     let dp = $d.add($i);
-                    let vp = $v.add($i);
+                    let vp = $v;
                     let nv = vld1q_f32(vp);
                     let d = vbslq_f32($on, vmulq_f32(vsubq_f32(nv, vld1q_f32(dp)), ig), z);
                     vst1q_f32(dp, d);
@@ -1467,11 +1695,12 @@ impl Fast {
                 }};
             }
             let (dbq, dbl, dkf, dkb, dtc, dsp, dws) = (self.d_bq.as_mut_ptr(), self.d_bl.as_mut_ptr(), self.d_kf.as_mut_ptr(), self.d_kb.as_mut_ptr(), self.d_tc.as_mut_ptr(), self.d_sp.as_mut_ptr(), self.d_ws.as_mut_ptr());
-            let (bq, bl, kf, kb, tc, sp, ws) = (self.lbq.as_mut_ptr(), self.lbl.as_mut_ptr(), self.lkf.as_mut_ptr(), self.lkb.as_mut_ptr(), self.tcs.as_mut_ptr(), self.spill.as_mut_ptr(), self.ws.as_mut_ptr());
-            let (lm, ub) = (self.lmom.as_mut_ptr(), self.lub.as_ptr());
             for i in (0..self.np).step_by(4) {
-                let link = vandq_u32(vmvnq_u32(vceqq_f32(vld1q_f32(dbl.add(i)), z)), vmvnq_u32(vceqq_f32(vld1q_f32(bl.add(i)), z)));
-                let node = vandq_u32(vmvnq_u32(vceqq_f32(vld1q_f32(dtc.add(i)), z)), vmvnq_u32(vceqq_f32(vld1q_f32(tc.add(i)), z)));
+                let (lk, ls, nk) = (&mut self.lk[i / 4], &mut self.ls[i / 4], &mut self.nk[i / 4]);
+                let (bq, bl, kf, kb, sp) = (lk.bq.as_mut_ptr(), lk.l.as_mut_ptr(), lk.kf.as_mut_ptr(), lk.kb.as_mut_ptr(), lk.spill.as_mut_ptr());
+                let (lm, ub, tc, ws) = (ls.mom.as_mut_ptr(), ls.u.as_ptr(), nk.tcs.as_mut_ptr(), nk.ws.as_mut_ptr());
+                let link = vandq_u32(vmvnq_u32(vceqq_f32(vld1q_f32(dbl.add(i)), z)), vmvnq_u32(vceqq_f32(vld1q_f32(bl), z)));
+                let node = vandq_u32(vmvnq_u32(vceqq_f32(vld1q_f32(dtc.add(i)), z)), vmvnq_u32(vceqq_f32(vld1q_f32(tc), z)));
                 lin!(dbq, bq, vandq_u32(link, b1), i);
                 let dl = lin!(dbl, bl, vandq_u32(link, b1), i);
                 lin!(dkf, kf, vandq_u32(link, b2), i);
@@ -1481,8 +1710,8 @@ impl Fast {
                 lin!(dws, ws, b16, i);
                 if es {
                     let shrink = vcltq_f32(dl, z);
-                    let mv = vmulq_f32(vld1q_f32(bl.add(i)), vld1q_f32(ub.add(i + 1)));
-                    vst1q_f32(lm.add(i), vbslq_f32(shrink, mv, vld1q_f32(lm.add(i))));
+                    let mv = vmulq_f32(vld1q_f32(bl), vld1q_f32(ub));
+                    vst1q_f32(lm, vbslq_f32(shrink, mv, vld1q_f32(lm)));
                 }
             }
         }
@@ -1494,103 +1723,33 @@ impl Fast {
             let z = vdupq_n_f32(0.0);
             let m = self.gmask;
             let (dbq, dbl, dkf, dkb, dtc, dsp, dws) = (self.d_bq.as_ptr(), self.d_bl.as_ptr(), self.d_kf.as_ptr(), self.d_kb.as_ptr(), self.d_tc.as_ptr(), self.d_sp.as_ptr(), self.d_ws.as_ptr());
-            let (bq, bl, kf, kb, tc, sp, ws) = (self.lbq.as_mut_ptr(), self.lbl.as_mut_ptr(), self.lkf.as_mut_ptr(), self.lkb.as_mut_ptr(), self.tcs.as_mut_ptr(), self.spill.as_mut_ptr(), self.ws.as_mut_ptr());
-            let (lm, ub) = (self.lmom.as_mut_ptr(), self.lub.as_ptr());
             for i in (0..self.np).step_by(4) {
+                let (lk, ls, nk) = (&mut self.lk[i / 4], &mut self.ls[i / 4], &mut self.nk[i / 4]);
+                let (bq, bl, kf, kb, sp) = (lk.bq.as_mut_ptr(), lk.l.as_mut_ptr(), lk.kf.as_mut_ptr(), lk.kb.as_mut_ptr(), lk.spill.as_mut_ptr());
+                let (lm, ub, tc, ws) = (ls.mom.as_mut_ptr(), ls.u.as_ptr(), nk.tcs.as_mut_ptr(), nk.ws.as_mut_ptr());
                 if m & 1 != 0 {
-                    vst1q_f32(bq.add(i), vaddq_f32(vld1q_f32(bq.add(i)), vld1q_f32(dbq.add(i))));
+                    vst1q_f32(bq, vaddq_f32(vld1q_f32(bq), vld1q_f32(dbq.add(i))));
                     let dl = vld1q_f32(dbl.add(i));
-                    let l = vaddq_f32(vld1q_f32(bl.add(i)), dl);
-                    vst1q_f32(bl.add(i), l);
+                    let l = vaddq_f32(vld1q_f32(bl), dl);
+                    vst1q_f32(bl, l);
                     if es {
-                        let mv = vmulq_f32(l, vld1q_f32(ub.add(i + 1)));
-                        vst1q_f32(lm.add(i), vbslq_f32(vcltq_f32(dl, z), mv, vld1q_f32(lm.add(i))));
+                        let mv = vmulq_f32(l, vld1q_f32(ub));
+                        vst1q_f32(lm, vbslq_f32(vcltq_f32(dl, z), mv, vld1q_f32(lm)));
                     }
                 }
                 if m & 2 != 0 {
-                    vst1q_f32(kf.add(i), vaddq_f32(vld1q_f32(kf.add(i)), vld1q_f32(dkf.add(i))));
-                    vst1q_f32(kb.add(i), vaddq_f32(vld1q_f32(kb.add(i)), vld1q_f32(dkb.add(i))));
+                    vst1q_f32(kf, vaddq_f32(vld1q_f32(kf), vld1q_f32(dkf.add(i))));
+                    vst1q_f32(kb, vaddq_f32(vld1q_f32(kb), vld1q_f32(dkb.add(i))));
                 }
                 if m & 4 != 0 {
-                    vst1q_f32(tc.add(i), vaddq_f32(vld1q_f32(tc.add(i)), vld1q_f32(dtc.add(i))));
+                    vst1q_f32(tc, vaddq_f32(vld1q_f32(tc), vld1q_f32(dtc.add(i))));
                 }
                 if m & 8 != 0 {
-                    vst1q_f32(sp.add(i), vaddq_f32(vld1q_f32(sp.add(i)), vld1q_f32(dsp.add(i))));
+                    vst1q_f32(sp, vaddq_f32(vld1q_f32(sp), vld1q_f32(dsp.add(i))));
                 }
                 if m & 16 != 0 {
-                    vst1q_f32(ws.add(i), vaddq_f32(vld1q_f32(ws.add(i)), vld1q_f32(dws.add(i))));
+                    vst1q_f32(ws, vaddq_f32(vld1q_f32(ws), vld1q_f32(dws.add(i))));
                 }
-            }
-        }
-    }
-
-    /// See the scalar version. Group i's node update lands after its link read p[i + 4] (the next
-    /// group's first node, not updated yet), so one pass keeps the step's order.
-    fn fused(&mut self, inv_t: f32, t: f32, vc: f32) -> f32 {
-        use core::arch::arm::*;
-        unsafe {
-            let it = vdupq_n_f32(inv_t);
-            let tv = vdupq_n_f32(t);
-            let zero = vdupq_n_f32(0.0);
-            let vol = vc >= 0.0;
-            let cv = vdupq_n_f32(vc);
-            let (p, ps, m, ub) = (self.p.as_mut_ptr(), self.lpsrc.as_mut_ptr(), self.lmom.as_mut_ptr(), self.lub.as_mut_ptr());
-            let (kf, kb, bq, bl, op) = (self.lkf.as_ptr(), self.lkb.as_ptr(), self.lbq.as_ptr(), self.lbl.as_ptr(), self.lopen.as_ptr());
-            let (sp, s1, s2, sfs) = (self.spill.as_ptr(), self.vs1.as_mut_ptr(), self.vs2.as_mut_ptr(), self.sfs.as_mut_ptr());
-            let (wv, wy, fs, tc) = (self.wv.as_mut_ptr(), self.wy.as_mut_ptr(), self.fs.as_mut_ptr(), self.tcs.as_ptr());
-            let (wn, wk, wi, ws, wr) = (self.wn.as_ptr(), self.wk.as_ptr(), self.winv.as_ptr(), self.ws.as_ptr(), self.wrad.as_ptr());
-            let mut acc = zero;
-            let mut uprev = zero; // lane 3 is lub[i] for the next group; lub[0] = 0
-            for i in (0..self.np).step_by(4) {
-                let mut fsum = vld1q_f32(sfs.add(i));
-                vst1q_f32(sfs.add(i), zero);
-                if vol {
-                    let a = vld1q_f32(s1.add(i));
-                    let a = vmlaq_f32(a, cv, vsubq_f32(vld1q_f32(sp.add(i)), a));
-                    vst1q_f32(s1.add(i), a);
-                    let b = vld1q_f32(s2.add(i));
-                    let b = vmlaq_f32(b, cv, vsubq_f32(a, b));
-                    vst1q_f32(s2.add(i), b);
-                    fsum = vaddq_f32(fsum, b);
-                }
-                let p0 = vld1q_f32(p.add(i));
-                let dp = vsubq_f32(p0, vld1q_f32(p.add(i + 1)));
-                let c = vmlaq_f32(vaddq_f32(dp, vld1q_f32(ps.add(i))), vld1q_f32(m.add(i)), it);
-                vst1q_f32(ps.add(i), zero);
-                let kk = vbslq_f32(vcgeq_f32(c, zero), vld1q_f32(kf.add(i)), vld1q_f32(kb.add(i)));
-                let den = vmlaq_f32(vld1q_f32(bq.add(i)), kk, vabsq_f32(vld1q_f32(ub.add(i + 1))));
-                let r = vrecpeq_f32(den);
-                let r = vmulq_f32(r, vrecpsq_f32(den, r));
-                let r = if LEAN_TWO_NEWTON { vmulq_f32(r, vrecpsq_f32(den, r)) } else { r };
-                let u = vmulq_f32(vmulq_f32(c, r), vld1q_f32(op.add(i)));
-                vst1q_f32(ub.add(i + 1), u);
-                vst1q_f32(m.add(i), vmulq_f32(vld1q_f32(bl.add(i)), u));
-                // lub[i..i + 4]: the previous group's lane 3, then u0, u1, u2
-                let ul = vextq_f32::<3>(uprev, u);
-                uprev = u;
-                fsum = vaddq_f32(fsum, vsubq_f32(ul, u));
-                let y = vld1q_f32(wy.add(i));
-                let num = vmlsq_f32(vmlaq_f32(p0, vld1q_f32(wn.add(i)), vld1q_f32(wv.add(i))), vld1q_f32(wk.add(i)), y);
-                let v = vmulq_f32(num, vld1q_f32(wi.add(i)));
-                vst1q_f32(wv.add(i), v);
-                vst1q_f32(wy.add(i), vmlaq_f32(y, tv, v));
-                let uw = vmulq_f32(vld1q_f32(ws.add(i)), v);
-                fsum = vsubq_f32(fsum, uw);
-                acc = vmlaq_f32(acc, uw, vld1q_f32(wr.add(i)));
-                vst1q_f32(fs.add(i), fsum);
-                vst1q_f32(p.add(i), vmlaq_f32(p0, vld1q_f32(tc.add(i)), fsum));
-            }
-            let s = vadd_f32(vget_low_f32(acc), vget_high_f32(acc));
-            vget_lane_f32::<0>(s) + vget_lane_f32::<1>(s)
-        }
-    }
-
-    fn nodes(&mut self) {
-        use core::arch::arm::*;
-        unsafe {
-            let (p, tc, fs) = (self.p.as_mut_ptr(), self.tcs.as_ptr(), self.fs.as_ptr());
-            for i in (0..self.np).step_by(4) {
-                vst1q_f32(p.add(i), vmlaq_f32(vld1q_f32(p.add(i)), vld1q_f32(tc.add(i)), vld1q_f32(fs.add(i))));
             }
         }
     }
